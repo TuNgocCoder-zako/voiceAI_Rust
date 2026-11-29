@@ -35,11 +35,14 @@ pub async fn capture_and_handle_followup(
     let mut one_breath_seed: Vec<Vec<f32>> = Vec::new();
     let mut is_one_breath = false;
 
-    // 1. Dò nhanh One-Breath khi được bật qua biến môi trường AI_ASSISTANT_ONE_BREATH=1
-    let one_breath_enabled = allow_one_breath && std::env::var("AI_ASSISTANT_ONE_BREATH").is_ok();
+    // 1. Dò nhanh One-Breath mặc định (có thể tắt bằng AI_ASSISTANT_ONE_BREATH=0)
+    let one_breath_enabled = allow_one_breath
+        && std::env::var("AI_ASSISTANT_ONE_BREATH")
+            .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+            .unwrap_or(true);
     if one_breath_enabled {
         if let Some(vad) = silero_vad.as_deref_mut() {
-            const PROBE_FRAMES: usize = 14; // 14 x 32ms = 448ms
+            const PROBE_FRAMES: usize = 10; // 10 x 32ms = 320ms
             let mut voice_after_tail = 0u32;
 
             for i in 0..PROBE_FRAMES {
@@ -53,9 +56,9 @@ pub async fn capture_and_handle_followup(
                 match ctx.recorder.read_frame_f32(&mut f, Some(&ctx.state_manager)) {
                     Ok(true) => {
                         let p = vad.process_chunk(&f).unwrap_or(0.0);
-                        // Chỉ tính giọng nói ở nửa sau cửa sổ (từ khung thứ 7 trở đi, 224ms..448ms)
-                        // để loại bỏ hoàn toàn âm đuôi "-xa" và tiếng vang dội phòng của Wake Word
-                        if i >= 7 && p >= 0.45 {
+                        // Chỉ tính giọng nói ở nửa sau cửa sổ (160ms..320ms)
+                        // để loại bỏ hoàn toàn âm đuôi "-xa" và tiếng vang của Wake Word
+                        if i >= 5 && p >= 0.45 {
                             voice_after_tail += 1;
                         }
                         one_breath_seed.push(f);
@@ -64,7 +67,7 @@ pub async fn capture_and_handle_followup(
                 }
             }
 
-            if voice_after_tail >= 5 {
+            if voice_after_tail >= 3 {
                 is_one_breath = true;
             }
         }
@@ -270,28 +273,79 @@ pub async fn execute_llm_query(
     update_ui: bool,
     speak: bool,
 ) {
-    let (target_model, role, options) = if let Some(ref m) = ctx.model_override {
-        (
-            m.to_string(),
-            voice_ai::ai::TaskRole::General,
-            voice_ai::ai::ChatOptions::default(),
-        )
-    } else {
-        ctx.model_router
-            .route_prompt_with_deep(prompt, force_deep, &ctx.config.model)
-            .await
+    let should_presearch = voice_ai::tools::web::needs_proactive_web_search(prompt);
+    let route_fut = async {
+        if let Some(ref m) = ctx.model_override {
+            let (bk, ep, _) = ctx.model_router.resolve_active_backend().await;
+            (
+                bk,
+                ep,
+                m.to_string(),
+                voice_ai::ai::TaskRole::General,
+                voice_ai::ai::ChatOptions::default(),
+            )
+        } else {
+            ctx.model_router
+                .route_prompt_with_backend(prompt, force_deep, &ctx.config.model)
+                .await
+        }
     };
 
+    let ((backend, endpoint, target_model, role, options), presearch_ctx) = if should_presearch {
+        if update_ui {
+            ctx.state_manager
+                .set_state_full(
+                    AssistantState::Thinking,
+                    Some("Đang tra cứu thông tin trực tuyến...".to_string()),
+                    Some(prompt.to_string()),
+                )
+                .await;
+        }
+        tokio::join!(route_fut, voice_ai::tools::web::search_web_snippets(prompt))
+    } else {
+        (route_fut.await, None)
+    };
+
+    let backend_label = match backend {
+        voice_ai::ai::BackendKind::Ollama => "Ollama",
+        voice_ai::ai::BackendKind::OpenAiCompat => "OpenAI API",
+    };
     println!(
-        "🌐 [Deep-Path LLM]: Điều hướng tự động -> model '{}' [{}]",
+        "🌐 [Deep-Path LLM | {}]: Điều hướng tự động -> model '{}' [{}]",
+        backend_label,
         target_model,
         role.label()
     );
 
-    let messages = {
-        let mut hist = ctx.history.lock().unwrap();
-        hist.build_messages(voice_ai::ai::ollama::SYSTEM_PROMPT, prompt)
+    let llm_client = if backend == ctx.ollama.backend() && endpoint == ctx.ollama.base_url() {
+        (*ctx.ollama).clone()
+    } else {
+        voice_ai::ai::OllamaClient::with_backend(&endpoint, &target_model, backend)
     };
+
+    let mut effective_prompt = prompt.to_string();
+    let has_presearch = presearch_ctx.is_some();
+    if let Some(ref web_ctx) = presearch_ctx {
+        println!("🌍 [Web RAG]: Đã lấy dữ liệu trực tuyến bổ sung cho '{}'.", prompt);
+        effective_prompt = format!(
+            "{}\n\n[Dữ liệu tra cứu trực tuyến đáng tin cậy — hãy dựa vào đây để trả lời chính xác, tự nhiên bằng tiếng Việt và KHÔNG bịa thông tin khác]:\n{}",
+            prompt, web_ctx
+        );
+    }
+
+    let mut messages = {
+        let mut hist = ctx.history.lock().unwrap();
+        hist.build_messages(voice_ai::ai::ollama::SYSTEM_PROMPT, &effective_prompt)
+    };
+    let tools = voice_ai::ai::assistant_tool_definitions();
+    let low_prompt = prompt.to_lowercase();
+    let might_need_local_tool = [
+        "mở ", "bật ", "tắt ", "đóng ", "âm lượng", "độ sáng", "wifi", "bluetooth",
+        "hẹn giờ", "báo thức", "pin", "ram", "cpu", "chụp màn hình", "khóa màn hình",
+    ]
+    .iter()
+    .any(|&kw| low_prompt.contains(kw));
+    let attach_tools = !has_presearch || might_need_local_tool;
 
     let mut tts_tx_opt: Option<std::sync::mpsc::Sender<String>> = None;
     let mut tts_handle: Option<tokio::task::JoinHandle<bool>> = None;
@@ -330,56 +384,146 @@ pub async fn execute_llm_query(
 
     let mut splitter = SentenceStreamSplitter::new();
     let mut visible_acc = String::new();
+    let mut raw_reply_acc = String::new();
+    let mut stream_res: Result<(), String> = Ok(());
     let was_cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let was_cancelled_cb = was_cancelled.clone();
+    const MAX_TOOL_ROUNDS: usize = 3;
 
-    let stream_res = ctx
-        .ollama
-        .chat_with_cancel(
-            Some(&target_model),
-            messages,
-            Some(options),
-            |chunk| {
-                if update_ui && ctx.state_manager.is_interrupted() {
-                    was_cancelled_cb.store(true, std::sync::atomic::Ordering::SeqCst);
-                    tts_tx_opt = None;
-                    return;
+    for round in 0..MAX_TOOL_ROUNDS {
+        if update_ui && ctx.state_manager.is_interrupted() {
+            was_cancelled.store(true, std::sync::atomic::Ordering::SeqCst);
+            break;
+        }
+
+        let was_cancelled_cb = was_cancelled.clone();
+        let allow_tools_this_round = attach_tools && (round + 1 < MAX_TOOL_ROUNDS);
+        // Nếu đã có dữ liệu Web RAG sẵn và không cần tool cục bộ -> tắt think để trả lời thẳng siêu nhanh;
+        // nếu đang kèm tool schema (hoặc bật Suy luận sâu) -> bật think ở lượt 0 để gọi tool chuẩn.
+        let round_think = if force_deep {
+            true
+        } else if round == 0 && allow_tools_this_round {
+            true
+        } else {
+            false
+        };
+
+        let turn_res = llm_client
+            .chat_turn_with_tools(
+                Some(&target_model),
+                &messages,
+                Some(options.clone()),
+                if allow_tools_this_round {
+                    Some(&tools)
+                } else {
+                    None
+                },
+                Some(round_think),
+                Some("3m"),
+                |chunk| {
+                    if update_ui && ctx.state_manager.is_interrupted() {
+                        was_cancelled_cb.store(true, std::sync::atomic::Ordering::SeqCst);
+                        tts_tx_opt = None;
+                        return;
+                    }
+
+                    print!("{}", chunk);
+                    let _ = io::stdout().flush();
+
+                    let ready_sentences = splitter.push(chunk);
+                    for sent in ready_sentences {
+                        if !visible_acc.is_empty() {
+                            visible_acc.push(' ');
+                        }
+                        visible_acc.push_str(&sent);
+
+                        if let Some(ref tx) = tts_tx_opt {
+                            let _ = tx.send(sent);
+                        }
+
+                        if update_ui {
+                            let _ = ui_tx.send(visible_acc.clone());
+                        }
+                    }
+                },
+                {
+                    let was_cancelled_poll = was_cancelled.clone();
+                    let mgr = ctx.state_manager.clone();
+                    move || {
+                        if update_ui && mgr.is_interrupted() {
+                            was_cancelled_poll.store(true, std::sync::atomic::Ordering::SeqCst);
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                },
+            )
+            .await
+            .map_err(|e| e.to_string());
+
+        match turn_res {
+            Ok(turn) => {
+                if was_cancelled.load(std::sync::atomic::Ordering::SeqCst)
+                    || (update_ui && ctx.state_manager.is_interrupted())
+                {
+                    was_cancelled.store(true, std::sync::atomic::Ordering::SeqCst);
+                    break;
                 }
 
-                print!("{}", chunk);
-                let _ = io::stdout().flush();
-
-                let ready_sentences = splitter.push(chunk);
-                for sent in ready_sentences {
-                    if !visible_acc.is_empty() {
-                        visible_acc.push(' ');
+                if !turn.content.is_empty() {
+                    if !raw_reply_acc.is_empty() {
+                        raw_reply_acc.push('\n');
                     }
-                    visible_acc.push_str(&sent);
-
-                    if let Some(ref tx) = tts_tx_opt {
-                        let _ = tx.send(sent);
-                    }
-
-                    if update_ui {
-                        let _ = ui_tx.send(visible_acc.clone());
-                    }
+                    raw_reply_acc.push_str(&turn.content);
                 }
-            },
-            {
-                let was_cancelled_poll = was_cancelled.clone();
-                let mgr = ctx.state_manager.clone();
-                move || {
-                    if update_ui && mgr.is_interrupted() {
-                        was_cancelled_poll.store(true, std::sync::atomic::Ordering::SeqCst);
-                        true
-                    } else {
-                        false
-                    }
+
+                if turn.tool_calls.is_empty() {
+                    break;
                 }
-            },
-        )
-        .await
-        .map_err(|e| e.to_string());
+
+                // Mô hình yêu cầu gọi tool thật
+                if update_ui && visible_acc.is_empty() {
+                    ctx.state_manager
+                        .set_state_full(
+                            AssistantState::Thinking,
+                            Some("Đang thực thi công cụ...".to_string()),
+                            Some(prompt.to_string()),
+                        )
+                        .await;
+                }
+
+                messages.push(voice_ai::ai::ChatMessage::assistant_with_tools(
+                    &turn.content,
+                    turn.tool_calls.clone(),
+                ));
+
+                for call in &turn.tool_calls {
+                    if update_ui && ctx.state_manager.is_interrupted() {
+                        was_cancelled.store(true, std::sync::atomic::Ordering::SeqCst);
+                        break;
+                    }
+                    println!(
+                        "\n🛠️ [Tool Call]: {}({})",
+                        call.function.name, call.function.arguments
+                    );
+                    let tool_out = voice_ai::ai::execute_tool_call(call, &ctx.app_index).await;
+                    println!("   ↳ [Kết quả]: {}", tool_out);
+                    messages.push(voice_ai::ai::ChatMessage::tool_result(
+                        &call.function.name,
+                        call.id.clone(),
+                        tool_out,
+                    ));
+                }
+
+                // Reset splitter cho lượt tổng hợp tiếp theo (nếu còn nội dung lỡ dở)
+                let _ = splitter.flush();
+            }
+            Err(e) => {
+                stream_res = Err(e);
+                break;
+            }
+        }
+    }
 
     drop(ui_tx);
     if let Some(h) = ui_handle {
@@ -398,9 +542,8 @@ pub async fn execute_llm_query(
     drop(tts_tx_opt);
 
     match stream_res {
-        Ok(raw_reply) => {
+        Ok(()) => {
             println!();
-            // Nếu đã bị ngắt bởi --stop / --relisten: chờ TTS dứt rồi thoát sạch, không ghi đè UI hay lịch sử
             if was_cancelled.load(std::sync::atomic::Ordering::SeqCst)
                 || (update_ui && ctx.state_manager.is_interrupted())
             {
@@ -410,11 +553,15 @@ pub async fn execute_llm_query(
                 return;
             }
 
-            let (_thought, mut clean_reply) = voice_ai::ai::filter_thinking_content(&raw_reply);
+            let (_thought, mut clean_reply) = voice_ai::ai::filter_thinking_content(&raw_reply_acc);
             if clean_reply.trim().is_empty() {
-                clean_reply =
-                    "Dạ, tôi chưa tổng hợp kịp câu trả lời. Bạn hỏi lại ngắn gọn hơn giúp tôi nhé."
-                        .to_string();
+                if !visible_acc.trim().is_empty() {
+                    clean_reply = visible_acc.trim().to_string();
+                } else {
+                    clean_reply =
+                        "Dạ, tôi chưa tổng hợp kịp câu trả lời. Bạn hỏi lại ngắn gọn hơn giúp tôi nhé."
+                            .to_string();
+                }
             }
 
             {
@@ -447,8 +594,8 @@ pub async fn execute_llm_query(
                 let _ = handle.await;
             }
             let msg = format!(
-                "Dạ, hiện tại dịch vụ Ollama chưa thể xử lý mô hình '{}': {}",
-                target_model, err_msg
+                "Dạ, hiện tại dịch vụ {} chưa thể xử lý mô hình '{}': {}",
+                backend_label, target_model, err_msg
             );
             println!("⚠️ {}", msg);
             if speak && ctx.tts.is_available() {

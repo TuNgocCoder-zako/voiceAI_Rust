@@ -145,9 +145,10 @@ static UNACCENTED_INTENT_MAP: LazyLock<Vec<ReplacementRule>> = LazyLock::new(|| 
 
 static PHONETIC_CLEANUP_RULES: LazyLock<Vec<ReplacementRule>> = LazyLock::new(|| {
     let rules: &[(&str, &str)] = &[
-        // Wake-word removal
+        // Wake-word & One-Breath tail fragment removal
         (r"(?i)^(?:ê\s+|này\s+|ơi\s+|chào\s+)*alexa(?:\s+ơi)?[\s,\.!\?]+", ""),
         (r"(?i)^(?:ê\s+|này\s+|ơi\s+|chào\s+)*jarvis(?:\s+ơi)?[\s,\.!\?]+", ""),
+        (r"(?i)^(?:xa|sạ|xạ|vít|vit)[\s,\.]+\b(mở|bật|tắt|đóng|kiểm|mấy|thời|hẹn|tăng|giảm|chụp|tìm)\b", "$1"),
         (r"(?i)^(?:à|ừm|ừ|này|ê)[\s,\.!\?]+", ""),
         // Diacritics "của sổ" -> "cửa sổ"
         (r"(?i)\bc[ủũụùú]a\s+s[ổỗộồốo]\b", "cửa sổ"),

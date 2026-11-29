@@ -2,60 +2,291 @@ use crate::ai::router::ChatOptions;
 use futures_util::StreamExt;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 pub const SYSTEM_PROMPT: &str = "\
 Bạn là Alexa, một trợ lý ảo hệ điều hành AI thông minh, nhanh nhẹn và hữu ích trên máy tính Linux.\n\
-Nguyên tắc trả lời:\n\
-- Luôn trả lời bằng tiếng Việt tự nhiên, gãy gọn và đủ ý. Khi được yêu cầu giải thích, hướng dẫn hoặc kể chuyện, hãy trình bày câu chữ hoàn chỉnh, không bỏ dở giữa chừng.\n\
-- Vì câu trả lời có thể được đọc qua giọng nói (TTS), hạn chế dùng bảng biểu phức tạp hay ký tự đặc biệt khó đọc.\n\
-- Thân thiện, nhiệt tình và chính xác.\
+Nguyên tắc hoạt động & trả lời:\n\
+- Luôn trả lời bằng tiếng Việt tự nhiên, gãy gọn, chính xác và đủ ý. Khi được yêu cầu giải thích, hướng dẫn hoặc kể chuyện, hãy trình bày câu chữ hoàn chỉnh.\n\
+- Vì câu trả lời có thể được đọc qua giọng nói (TTS), hạn chế dùng bảng biểu markdown phức tạp hay ký tự đặc biệt khó đọc.\n\
+- Bạn được cấp các công cụ thực thi thật trên máy tính (mở/đóng ứng dụng, chỉnh âm lượng/độ sáng/Wi-Fi/Bluetooth, kiểm tra hệ thống/pin/Git/Docker, đặt hẹn giờ/báo thức, xem thời tiết) và công cụ tìm kiếm thông tin trực tuyến (`search_web`).\n\
+- Khi người dùng yêu cầu thao tác máy tính mà bạn có tool phù hợp, hãy GỌI TOOL ngay để thực hiện thật thay vì hướng dẫn lệnh Terminal.\n\
+- Khi được hỏi kiến thức thời sự, sự kiện mới, giá cả hoặc thông tin chưa chắc chắn, hãy gọi `search_web` trước khi trả lời.\
 ";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackendKind {
+    Ollama,
+    OpenAiCompat,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct ToolFunctionCall {
+    pub name: String,
+    pub arguments: serde_json::Value,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct ToolCall {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    pub function: ToolFunctionCall,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct ToolFunctionSchema {
+    pub name: String,
+    pub description: String,
+    pub parameters: serde_json::Value,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct ToolDefinition {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub function: ToolFunctionSchema,
+}
+
+impl ToolDefinition {
+    pub fn function(name: &str, description: &str, parameters: serde_json::Value) -> Self {
+        Self {
+            kind: "function".to_string(),
+            function: ToolFunctionSchema {
+                name: name.to_string(),
+                description: description.to_string(),
+                parameters,
+            },
+        }
+    }
+}
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct ChatMessage {
     pub role: String,
     pub content: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_calls: Option<Vec<ToolCall>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
+}
+
+impl ChatMessage {
+    pub fn system(content: impl Into<String>) -> Self {
+        Self {
+            role: "system".to_string(),
+            content: content.into(),
+            tool_calls: None,
+            tool_name: None,
+            tool_call_id: None,
+        }
+    }
+
+    pub fn user(content: impl Into<String>) -> Self {
+        Self {
+            role: "user".to_string(),
+            content: content.into(),
+            tool_calls: None,
+            tool_name: None,
+            tool_call_id: None,
+        }
+    }
+
+    pub fn assistant(content: impl Into<String>) -> Self {
+        Self {
+            role: "assistant".to_string(),
+            content: content.into(),
+            tool_calls: None,
+            tool_name: None,
+            tool_call_id: None,
+        }
+    }
+
+    pub fn assistant_with_tools(content: impl Into<String>, tool_calls: Vec<ToolCall>) -> Self {
+        Self {
+            role: "assistant".to_string(),
+            content: content.into(),
+            tool_calls: if tool_calls.is_empty() {
+                None
+            } else {
+                Some(tool_calls)
+            },
+            tool_name: None,
+            tool_call_id: None,
+        }
+    }
+
+    pub fn tool_result(
+        tool_name: impl Into<String>,
+        tool_call_id: Option<String>,
+        content: impl Into<String>,
+    ) -> Self {
+        Self {
+            role: "tool".to_string(),
+            content: content.into(),
+            tool_calls: None,
+            tool_name: Some(tool_name.into()),
+            tool_call_id,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ChatTurnOutput {
+    pub content: String,
+    pub tool_calls: Vec<ToolCall>,
 }
 
 #[derive(Debug, Serialize)]
-struct ChatRequest {
+struct OllamaChatRequest<'a> {
     model: String,
-    messages: Vec<ChatMessage>,
+    messages: &'a [ChatMessage],
     stream: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     options: Option<ChatOptions>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tools: Option<&'a [ToolDefinition]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    think: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    keep_alive: Option<&'a str>,
 }
 
 #[derive(Debug, Deserialize)]
-struct ChatChunk {
-    message: Option<ChunkMessage>,
+struct OllamaChatChunk {
+    message: Option<OllamaChunkMessage>,
     done: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
-struct ChunkMessage {
+struct OllamaChunkMessage {
     #[serde(default)]
     content: String,
     #[serde(default)]
     #[allow(dead_code)]
     thinking: Option<String>,
+    #[serde(default)]
+    tool_calls: Option<Vec<OllamaToolCallChunk>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OllamaToolCallChunk {
+    #[serde(default)]
+    id: Option<String>,
+    function: OllamaToolFunctionChunk,
+}
+
+#[derive(Debug, Deserialize)]
+struct OllamaToolFunctionChunk {
+    name: String,
+    #[serde(default)]
+    arguments: serde_json::Value,
+}
+
+// --- OpenAI-compatible (LM Studio) wire structs ---
+
+#[derive(Debug, Serialize)]
+struct OpenAiMessage {
+    role: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    content: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_calls: Option<Vec<OpenAiOutboundToolCall>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_call_id: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct OpenAiOutboundToolCall {
+    id: String,
+    #[serde(rename = "type")]
+    kind: String,
+    function: OpenAiOutboundToolFunction,
+}
+
+#[derive(Debug, Serialize)]
+struct OpenAiOutboundToolFunction {
+    name: String,
+    arguments: String,
+}
+
+#[derive(Debug, Serialize)]
+struct OpenAiChatRequest<'a> {
+    model: String,
+    messages: Vec<OpenAiMessage>,
+    stream: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    temperature: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_tokens: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    top_p: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tools: Option<&'a [ToolDefinition]>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OpenAiStreamChunk {
+    choices: Option<Vec<OpenAiChoice>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OpenAiChoice {
+    delta: Option<OpenAiDelta>,
+    finish_reason: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OpenAiDelta {
+    content: Option<String>,
+    tool_calls: Option<Vec<OpenAiDeltaToolCall>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OpenAiDeltaToolCall {
+    #[serde(default)]
+    index: usize,
+    id: Option<String>,
+    function: Option<OpenAiDeltaFunction>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OpenAiDeltaFunction {
+    name: Option<String>,
+    arguments: Option<String>,
+}
+
+#[derive(Default)]
+struct OpenAiToolCallAcc {
+    id: Option<String>,
+    name: String,
+    arguments_raw: String,
 }
 
 #[derive(Clone)]
 pub struct OllamaClient {
     base_url: String,
     default_model: String,
+    backend: BackendKind,
     client: Client,
 }
 
 impl OllamaClient {
     pub fn new(base_url: &str, default_model: &str) -> Self {
+        Self::with_backend(base_url, default_model, BackendKind::Ollama)
+    }
+
+    pub fn with_backend(base_url: &str, default_model: &str, backend: BackendKind) -> Self {
         Self {
             base_url: base_url.trim_end_matches('/').to_string(),
             default_model: default_model.to_string(),
+            backend,
             client: Client::builder()
-                .connect_timeout(Duration::from_secs(15))
+                .connect_timeout(Duration::from_secs(10))
                 .build()
                 .unwrap_or_default(),
         }
@@ -69,6 +300,10 @@ impl OllamaClient {
         &self.default_model
     }
 
+    pub fn backend(&self) -> BackendKind {
+        self.backend
+    }
+
     pub async fn chat<F>(
         &self,
         messages: Vec<ChatMessage>,
@@ -77,7 +312,8 @@ impl OllamaClient {
     where
         F: FnMut(&str) + Send,
     {
-        self.chat_with_options(None, messages, None, chunk_callback).await
+        self.chat_with_options(None, messages, None, chunk_callback)
+            .await
     }
 
     pub async fn chat_with_options<F>(
@@ -90,7 +326,8 @@ impl OllamaClient {
     where
         F: FnMut(&str) + Send,
     {
-        self.chat_with_cancel(model_override, messages, options, chunk_callback, || false).await
+        self.chat_with_cancel(model_override, messages, options, chunk_callback, || false)
+            .await
     }
 
     pub async fn chat_with_cancel<F, C>(
@@ -98,27 +335,103 @@ impl OllamaClient {
         model_override: Option<&str>,
         messages: Vec<ChatMessage>,
         options: Option<ChatOptions>,
-        mut chunk_callback: F,
+        chunk_callback: F,
         is_cancelled: C,
     ) -> Result<String, Box<dyn std::error::Error>>
     where
         F: FnMut(&str) + Send,
         C: Fn() -> bool + Send,
     {
+        let out = self
+            .chat_turn_with_tools(
+                model_override,
+                &messages,
+                options,
+                None,
+                None,
+                Some("3m"),
+                chunk_callback,
+                is_cancelled,
+            )
+            .await
+            .map_err(|e| e as Box<dyn std::error::Error>)?;
+        Ok(out.content)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn chat_turn_with_tools<F, C>(
+        &self,
+        model_override: Option<&str>,
+        messages: &[ChatMessage],
+        options: Option<ChatOptions>,
+        tools: Option<&[ToolDefinition]>,
+        think: Option<bool>,
+        keep_alive: Option<&str>,
+        chunk_callback: F,
+        is_cancelled: C,
+    ) -> Result<ChatTurnOutput, Box<dyn std::error::Error + Send + Sync>>
+    where
+        F: FnMut(&str) + Send,
+        C: Fn() -> bool + Send,
+    {
+        match self.backend {
+            BackendKind::Ollama => {
+                self.stream_ollama_turn(
+                    model_override,
+                    messages,
+                    options,
+                    tools,
+                    think,
+                    keep_alive,
+                    chunk_callback,
+                    is_cancelled,
+                )
+                .await
+            }
+            BackendKind::OpenAiCompat => {
+                self.stream_openai_turn(
+                    model_override,
+                    messages,
+                    options,
+                    tools,
+                    chunk_callback,
+                    is_cancelled,
+                )
+                .await
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn stream_ollama_turn<F, C>(
+        &self,
+        model_override: Option<&str>,
+        messages: &[ChatMessage],
+        options: Option<ChatOptions>,
+        tools: Option<&[ToolDefinition]>,
+        think: Option<bool>,
+        keep_alive: Option<&str>,
+        mut chunk_callback: F,
+        is_cancelled: C,
+    ) -> Result<ChatTurnOutput, Box<dyn std::error::Error + Send + Sync>>
+    where
+        F: FnMut(&str) + Send,
+        C: Fn() -> bool + Send,
+    {
         if is_cancelled() {
-            return Ok(String::new());
+            return Ok(ChatTurnOutput::default());
         }
 
-        let target_model = model_override
-            .unwrap_or(&self.default_model)
-            .to_string();
-
+        let target_model = model_override.unwrap_or(&self.default_model).to_string();
         let url = format!("{}/api/chat", self.base_url);
-        let payload = ChatRequest {
+        let payload = OllamaChatRequest {
             model: target_model,
             messages,
             stream: true,
             options,
+            tools,
+            think,
+            keep_alive,
         };
 
         let send_fut = self.client.post(&url).json(&payload).send();
@@ -129,7 +442,7 @@ impl OllamaClient {
                     tokio::time::sleep(Duration::from_millis(30)).await;
                 }
             } => {
-                return Ok(String::new()); // Drop send_fut -> ngắt kết nối Ollama ngay trong giai đoạn prefill
+                return Ok(ChatTurnOutput::default());
             }
         };
 
@@ -141,21 +454,53 @@ impl OllamaClient {
 
         let mut stream = response.bytes_stream();
         let mut byte_buf: Vec<u8> = Vec::new();
-        let mut full_content = String::new();
+        let mut out = ChatTurnOutput::default();
         let mut is_done = false;
+
+        let handle_line = |trimmed: &str,
+                           out: &mut ChatTurnOutput,
+                           cb: &mut F,
+                           done_flag: &mut bool| {
+            if trimmed.is_empty() {
+                return;
+            }
+            if let Ok(data) = serde_json::from_str::<OllamaChatChunk>(trimmed) {
+                if let Some(msg) = data.message {
+                    if !msg.content.is_empty() {
+                        cb(&msg.content);
+                        out.content.push_str(&msg.content);
+                    }
+                    if let Some(calls) = msg.tool_calls {
+                        for tc in calls {
+                            out.tool_calls.push(ToolCall {
+                                id: tc.id,
+                                kind: Some("function".to_string()),
+                                function: ToolFunctionCall {
+                                    name: tc.function.name,
+                                    arguments: tc.function.arguments,
+                                },
+                            });
+                        }
+                    }
+                }
+                if data.done == Some(true) {
+                    *done_flag = true;
+                }
+            }
+        };
 
         loop {
             let next_item = tokio::select! {
                 item = stream.next() => item,
-                _ = tokio::time::sleep(std::time::Duration::from_secs(25)) => {
+                _ = tokio::time::sleep(Duration::from_secs(25)) => {
                     return Err("Ollama phản hồi quá chậm (timeout 25s)".into());
                 }
                 _ = async {
                     while !is_cancelled() {
-                        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+                        tokio::time::sleep(Duration::from_millis(30)).await;
                     }
                 } => {
-                    return Ok(full_content);
+                    return Ok(out);
                 }
             };
 
@@ -163,25 +508,178 @@ impl OllamaClient {
             let chunk = chunk_res?;
             byte_buf.extend_from_slice(&chunk);
 
-            // Chỉ parse khi đã gom đủ trọn vẹn 1 dòng kết thúc bằng '\n'
+            while let Some(newline_pos) = byte_buf.iter().position(|&b| b == b'\n') {
+                let line_bytes: Vec<u8> = byte_buf.drain(..=newline_pos).collect();
+                let line = String::from_utf8_lossy(&line_bytes);
+                handle_line(line.trim(), &mut out, &mut chunk_callback, &mut is_done);
+                if is_done {
+                    break;
+                }
+            }
+
+            if is_done {
+                break;
+            }
+        }
+
+        if !is_done && !is_cancelled() && !byte_buf.is_empty() {
+            let line = String::from_utf8_lossy(&byte_buf);
+            handle_line(line.trim(), &mut out, &mut chunk_callback, &mut is_done);
+        }
+
+        Ok(out)
+    }
+
+    async fn stream_openai_turn<F, C>(
+        &self,
+        model_override: Option<&str>,
+        messages: &[ChatMessage],
+        options: Option<ChatOptions>,
+        tools: Option<&[ToolDefinition]>,
+        mut chunk_callback: F,
+        is_cancelled: C,
+    ) -> Result<ChatTurnOutput, Box<dyn std::error::Error + Send + Sync>>
+    where
+        F: FnMut(&str) + Send,
+        C: Fn() -> bool + Send,
+    {
+        if is_cancelled() {
+            return Ok(ChatTurnOutput::default());
+        }
+
+        let target_model = model_override.unwrap_or(&self.default_model).to_string();
+        let oai_messages: Vec<OpenAiMessage> = messages
+            .iter()
+            .map(|m| OpenAiMessage {
+                role: m.role.clone(),
+                content: if m.content.is_empty() && m.tool_calls.is_some() {
+                    None
+                } else {
+                    Some(m.content.clone())
+                },
+                tool_calls: m.tool_calls.as_ref().map(|calls| {
+                    calls
+                        .iter()
+                        .enumerate()
+                        .map(|(i, tc)| OpenAiOutboundToolCall {
+                            id: tc
+                                .id
+                                .clone()
+                                .unwrap_or_else(|| format!("call_{}", i)),
+                            kind: "function".to_string(),
+                            function: OpenAiOutboundToolFunction {
+                                name: tc.function.name.clone(),
+                                arguments: if tc.function.arguments.is_string() {
+                                    tc.function.arguments.as_str().unwrap_or("{}").to_string()
+                                } else {
+                                    tc.function.arguments.to_string()
+                                },
+                            },
+                        })
+                        .collect()
+                }),
+                tool_call_id: m.tool_call_id.clone(),
+            })
+            .collect();
+
+        let opts = options.unwrap_or_default();
+        let payload = OpenAiChatRequest {
+            model: target_model,
+            messages: oai_messages,
+            stream: true,
+            temperature: opts.temperature,
+            max_tokens: opts.num_predict,
+            top_p: opts.top_p,
+            tools,
+        };
+
+        let url = format!("{}/v1/chat/completions", self.base_url);
+        let send_fut = self.client.post(&url).json(&payload).send();
+        let response = tokio::select! {
+            res = send_fut => res?,
+            _ = async {
+                while !is_cancelled() {
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                }
+            } => {
+                return Ok(ChatTurnOutput::default());
+            }
+        };
+
+        if !response.status().is_success() {
+            let status = response.status();
+            let err_body = response.text().await.unwrap_or_default();
+            return Err(format!("LM Studio / OpenAI HTTP {}: {}", status, err_body.trim()).into());
+        }
+
+        let mut stream = response.bytes_stream();
+        let mut byte_buf: Vec<u8> = Vec::new();
+        let mut out = ChatTurnOutput::default();
+        let mut tool_acc: BTreeMap<usize, OpenAiToolCallAcc> = BTreeMap::new();
+        let mut is_done = false;
+
+        loop {
+            let next_item = tokio::select! {
+                item = stream.next() => item,
+                _ = tokio::time::sleep(Duration::from_secs(25)) => {
+                    return Err("LLM phản hồi quá chậm (timeout 25s)".into());
+                }
+                _ = async {
+                    while !is_cancelled() {
+                        tokio::time::sleep(Duration::from_millis(30)).await;
+                    }
+                } => {
+                    return Ok(out);
+                }
+            };
+
+            let Some(chunk_res) = next_item else { break; };
+            let chunk = chunk_res?;
+            byte_buf.extend_from_slice(&chunk);
+
             while let Some(newline_pos) = byte_buf.iter().position(|&b| b == b'\n') {
                 let line_bytes: Vec<u8> = byte_buf.drain(..=newline_pos).collect();
                 let line = String::from_utf8_lossy(&line_bytes);
                 let trimmed = line.trim();
-                if trimmed.is_empty() {
+                if trimmed.is_empty() || trimmed.starts_with(':') {
                     continue;
                 }
-
-                if let Ok(data) = serde_json::from_str::<ChatChunk>(trimmed) {
-                    if let Some(msg) = data.message {
-                        if !msg.content.is_empty() {
-                            chunk_callback(&msg.content);
-                            full_content.push_str(&msg.content);
+                let data_str = trimmed.strip_prefix("data:").unwrap_or(trimmed).trim();
+                if data_str == "[DONE]" {
+                    is_done = true;
+                    break;
+                }
+                if let Ok(parsed) = serde_json::from_str::<OpenAiStreamChunk>(data_str) {
+                    if let Some(choices) = parsed.choices {
+                        for ch in choices {
+                            if let Some(delta) = ch.delta {
+                                if let Some(text) = delta.content {
+                                    if !text.is_empty() {
+                                        chunk_callback(&text);
+                                        out.content.push_str(&text);
+                                    }
+                                }
+                                if let Some(deltas) = delta.tool_calls {
+                                    for d in deltas {
+                                        let entry = tool_acc.entry(d.index).or_default();
+                                        if let Some(id) = d.id {
+                                            entry.id = Some(id);
+                                        }
+                                        if let Some(func) = d.function {
+                                            if let Some(name) = func.name {
+                                                entry.name.push_str(&name);
+                                            }
+                                            if let Some(args) = func.arguments {
+                                                entry.arguments_raw.push_str(&args);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if ch.finish_reason.is_some() {
+                                // Continue draining until [DONE] or stream end
+                            }
                         }
-                    }
-                    if data.done == Some(true) {
-                        is_done = true;
-                        break;
                     }
                 }
             }
@@ -191,25 +689,22 @@ impl OllamaClient {
             }
         }
 
-        // Xử lý dòng cuối nếu server đóng kết nối không kèm '\n'
-        if !is_done && !is_cancelled() && !byte_buf.is_empty() {
-            let line = String::from_utf8_lossy(&byte_buf);
-            if let Ok(data) = serde_json::from_str::<ChatChunk>(line.trim()) {
-                if let Some(msg) = data.message {
-                    if !msg.content.is_empty() {
-                        chunk_callback(&msg.content);
-                        full_content.push_str(&msg.content);
-                    }
-                }
+        for (idx, acc) in tool_acc {
+            if acc.name.is_empty() {
+                continue;
             }
+            let args_val = serde_json::from_str::<serde_json::Value>(&acc.arguments_raw)
+                .unwrap_or_else(|_| serde_json::Value::String(acc.arguments_raw));
+            out.tool_calls.push(ToolCall {
+                id: Some(acc.id.unwrap_or_else(|| format!("call_{}", idx))),
+                kind: Some("function".to_string()),
+                function: ToolFunctionCall {
+                    name: acc.name,
+                    arguments: args_val,
+                },
+            });
         }
 
-        if full_content.trim().is_empty() && !is_cancelled() {
-            let fallback = "Dạ, tôi chưa tổng hợp kịp câu trả lời. Bạn hỏi lại ngắn gọn hơn giúp tôi nhé.";
-            chunk_callback(fallback);
-            return Ok(fallback.to_string());
-        }
-
-        Ok(full_content)
+        Ok(out)
     }
 }

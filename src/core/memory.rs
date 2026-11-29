@@ -117,30 +117,18 @@ impl ConversationHistory {
     pub fn build_messages(&mut self, system_prompt: &str, current_prompt: &str) -> Vec<ChatMessage> {
         self.expire_if_stale();
         let mut out = Vec::with_capacity(self.messages.len() + 2);
-        out.push(ChatMessage {
-            role: "system".to_string(),
-            content: system_prompt.to_string(),
-        });
+        out.push(ChatMessage::system(system_prompt));
         for m in &self.messages {
             out.push(m.clone());
         }
-        out.push(ChatMessage {
-            role: "user".to_string(),
-            content: current_prompt.to_string(),
-        });
+        out.push(ChatMessage::user(current_prompt));
         out
     }
 
     pub fn push_turn(&mut self, user_msg: &str, assistant_msg: &str) {
         self.expire_if_stale();
-        self.messages.push_back(ChatMessage {
-            role: "user".to_string(),
-            content: user_msg.to_string(),
-        });
-        self.messages.push_back(ChatMessage {
-            role: "assistant".to_string(),
-            content: assistant_msg.to_string(),
-        });
+        self.messages.push_back(ChatMessage::user(user_msg));
+        self.messages.push_back(ChatMessage::assistant(assistant_msg));
         while self.messages.len() > self.max_messages {
             self.messages.pop_front();
         }

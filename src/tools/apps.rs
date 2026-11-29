@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 use walkdir::WalkDir;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -49,7 +50,12 @@ pub fn build_app_index() -> AppIndex {
 
                     if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
                         let stem_key = stem.to_lowercase();
-                        index.entry(stem_key).or_insert_with(|| app.clone());
+                        index.entry(stem_key.clone()).or_insert_with(|| app.clone());
+                        if let Some((_, tail)) = stem_key.rsplit_once('.') {
+                            if tail.len() >= 2 {
+                                index.entry(tail.to_string()).or_insert_with(|| app.clone());
+                            }
+                        }
                     }
                 }
             }
@@ -141,27 +147,42 @@ pub fn is_browser_query(q: &str) -> bool {
     )
 }
 
+static DEFAULT_BROWSER_STEM: OnceLock<Option<String>> = OnceLock::new();
+
+fn cached_default_browser_stem() -> Option<&'static str> {
+    DEFAULT_BROWSER_STEM
+        .get_or_init(|| {
+            Command::new("xdg-settings")
+                .args(["get", "default-web-browser"])
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| {
+                    String::from_utf8_lossy(&o.stdout)
+                        .trim()
+                        .to_lowercase()
+                        .trim_end_matches(".desktop")
+                        .to_string()
+                })
+                .filter(|s| !s.is_empty())
+        })
+        .as_deref()
+}
+
 pub fn find_installed_browser<'a>(index: &'a AppIndex) -> Option<&'a DesktopApp> {
-    // 1. Tra cứu trình duyệt mặc định hệ thống từ xdg-settings
-    if let Ok(out) = Command::new("xdg-settings")
-        .args(["get", "default-web-browser"])
-        .output()
-    {
-        if out.status.success() {
-            let default_name = String::from_utf8_lossy(&out.stdout).trim().to_lowercase();
-            let stem = default_name.trim_end_matches(".desktop");
-            if let Some(app) = index.get(stem) {
+    // 1. Tra cứu trình duyệt mặc định hệ thống (đã cache OnceLock -> 0 µs từ lần thứ 2)
+    if let Some(stem) = cached_default_browser_stem() {
+        if let Some(app) = index.get(stem) {
+            return Some(app);
+        }
+        if let Some((first, _)) = stem.split_once('_') {
+            if let Some(app) = index.get(first) {
                 return Some(app);
             }
-            if let Some((first, _)) = stem.split_once('_') {
-                if let Some(app) = index.get(first) {
-                    return Some(app);
-                }
-            }
-            if let Some((first, _)) = stem.split_once('-') {
-                if let Some(app) = index.get(first) {
-                    return Some(app);
-                }
+        }
+        if let Some((first, _)) = stem.split_once('-') {
+            if let Some(app) = index.get(first) {
+                return Some(app);
             }
         }
     }
@@ -253,16 +274,34 @@ pub fn match_app<'a>(query: &str, index: &'a AppIndex) -> Option<&'a DesktopApp>
         return Some(app);
     }
 
-    // 3. Khớp tiền tố hoặc chứa chuỗi (contains)
-    for (name, app) in index.iter() {
-        if name == alias_target || name.contains(&q) || name.contains(alias_target) {
-            return Some(app);
+    // 3. Khớp tiền tố hoặc chứa chuỗi (contains) — bỏ qua package ID dạng RDNS (vd: io.github.foo.cpu-x)
+    if q.len() >= 2 {
+        for (name, app) in index.iter() {
+            if name.contains('.') {
+                continue;
+            }
+            if name == alias_target || name.contains(&q) || name.contains(alias_target) {
+                return Some(app);
+            }
         }
     }
 
-    // 4. Mờ nâng cao với Sorensen-Dice similarity (>= 0.78)
+    // 4. Fallback trình duyệt trước khi làm mờ: nếu gọi trình duyệt cụ thể chưa cài -> mở trình duyệt mặc định
+    if matches!(
+        q.as_str(),
+        "chrome" | "google chrome" | "brave" | "edge" | "microsoft edge" | "cốc cốc" | "coc coc" | "opera"
+    ) {
+        if let Some(browser) = find_installed_browser(index) {
+            return Some(browser);
+        }
+    }
+
+    // 5. Mờ nâng cao với Sorensen-Dice similarity (>= 0.78)
     let mut best_match: Option<(&DesktopApp, f64)> = None;
     for (name, app) in index.iter() {
+        if name.contains('.') {
+            continue;
+        }
         let sim = strsim::sorensen_dice(&q, name);
         if sim >= 0.78 {
             if let Some((_, best_sim)) = best_match {
@@ -279,31 +318,26 @@ pub fn match_app<'a>(query: &str, index: &'a AppIndex) -> Option<&'a DesktopApp>
         return Some(app);
     }
 
-    // 5. Fallback trình duyệt: nếu người dùng gọi tên trình duyệt cụ thể mà máy chưa cài
-    // (như Chrome, Brave, Edge, Cốc Cốc) -> mở ngay trình duyệt mặc định hiện có
-    if matches!(
-        q.as_str(),
-        "chrome" | "google chrome" | "brave" | "edge" | "microsoft edge" | "cốc cốc" | "coc coc" | "opera"
-    ) {
-        if let Some(browser) = find_installed_browser(index) {
-            return Some(browser);
-        }
-    }
-
     None
 }
 
 pub fn find_app_in_text<'a>(text: &str, index: &'a AppIndex) -> Option<&'a DesktopApp> {
     let lower = text.to_lowercase();
     for (name, app) in index.iter() {
-        if name.len() >= 3 && lower.contains(name) {
+        if name.contains('.') || name.len() < 3 {
+            continue;
+        }
+        if lower.contains(name) {
             return Some(app);
         }
     }
     None
 }
 
-fn inject_live_env(cmd: &mut Command) {
+static CACHED_LIVE_ENV: OnceLock<Vec<(String, String)>> = OnceLock::new();
+
+fn fetch_live_env() -> Vec<(String, String)> {
+    let mut vars = Vec::new();
     if let Ok(out) = Command::new("systemctl")
         .args(["--user", "show-environment"])
         .output()
@@ -321,12 +355,42 @@ fn inject_live_env(cmd: &mut Command) {
                             | "XDG_RUNTIME_DIR"
                             | "XDG_CURRENT_DESKTOP"
                     ) {
-                        cmd.env(k, v);
+                        vars.push((k.to_string(), v.to_string()));
                     }
                 }
             }
         }
     }
+    vars
+}
+
+pub(crate) fn inject_live_env(cmd: &mut Command) {
+    let vars = CACHED_LIVE_ENV.get_or_init(|| {
+        let fetched = fetch_live_env();
+        if fetched.iter().any(|(k, _)| k == "DISPLAY" || k == "WAYLAND_DISPLAY") {
+            fetched
+        } else {
+            fetch_live_env()
+        }
+    });
+    for (k, v) in vars {
+        cmd.env(k, v);
+    }
+}
+
+fn find_binary_fast(bin: &str) -> bool {
+    if bin.starts_with('/') {
+        return Path::new(bin).exists();
+    }
+    let common_dirs = ["/usr/bin", "/usr/local/bin", "/snap/bin"];
+    if common_dirs.iter().any(|d| Path::new(d).join(bin).exists()) {
+        return true;
+    }
+    Command::new("which")
+        .arg(bin)
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
 }
 
 pub fn try_launch_known_binary(target: &str) -> Option<String> {
@@ -372,27 +436,20 @@ pub fn try_launch_known_binary(target: &str) -> Option<String> {
     };
 
     for &bin in candidates {
-        let exists = if bin.starts_with('/') {
-            Path::new(bin).exists()
-        } else {
-            Command::new("which")
-                .arg(bin)
-                .output()
-                .map(|o| o.status.success())
-                .unwrap_or(false)
-        };
-
-        if exists {
-            let mut cmd = Command::new("sh");
-            cmd.arg("-c")
-                .arg(format!("nohup \"{}\" >/dev/null 2>&1 &", bin))
-                .stdout(Stdio::null())
-                .stderr(Stdio::null());
-            inject_live_env(&mut cmd);
-
-            if cmd.spawn().is_ok() {
-                return Some(bin.to_string());
-            }
+        if find_binary_fast(bin) {
+            let bin_owned = bin.to_string();
+            std::thread::spawn(move || {
+                let mut cmd = Command::new("sh");
+                cmd.arg("-c")
+                    .arg(format!("nohup \"{}\" >/dev/null 2>&1 &", bin_owned))
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+                inject_live_env(&mut cmd);
+                if let Ok(mut child) = cmd.spawn() {
+                    let _ = child.wait();
+                }
+            });
+            return Some(bin.to_string());
         }
     }
 
@@ -400,32 +457,45 @@ pub fn try_launch_known_binary(target: &str) -> Option<String> {
 }
 
 pub fn launch_desktop_app(app: &DesktopApp) -> bool {
-    // 1. Thử khởi chạy chuẩn Desktop thông qua gtk-launch
-    if let Some(fname) = app.desktop_file.file_name() {
-        let mut cmd = Command::new("gtk-launch");
-        cmd.arg(fname)
+    let fname = app.desktop_file.file_name().map(|f| f.to_os_string());
+    let exec_cmd = app.exec.clone();
+
+    // Khởi chạy ở luồng nền để Fast-Path NLU & TTS phản hồi ngay tức thì (< 1ms)
+    std::thread::spawn(move || {
+        // 1. Thử khởi chạy chuẩn Desktop thông qua gtk-launch
+        if let Some(fname) = fname {
+            let mut cmd = Command::new("gtk-launch");
+            cmd.arg(&fname)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            inject_live_env(&mut cmd);
+
+            if let Ok(mut child) = cmd.spawn() {
+                std::thread::sleep(std::time::Duration::from_millis(60));
+                match child.try_wait() {
+                    Ok(Some(status)) if status.success() => return,
+                    Ok(None) => {
+                        let _ = child.wait();
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // 2. Fallback: Chạy trực tiếp binary từ trường Exec trong .desktop file
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c")
+            .arg(format!("nohup {} >/dev/null 2>&1 &", exec_cmd))
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         inject_live_env(&mut cmd);
-
         if let Ok(mut child) = cmd.spawn() {
-            std::thread::sleep(std::time::Duration::from_millis(60));
-            match child.try_wait() {
-                Ok(Some(status)) if status.success() => return true,
-                Ok(None) => return true, // Tiến trình vẫn đang sống và chạy tốt
-                _ => {} // Lỗi D-Bus hoặc gtk-launch thoát sớm -> chuyển sang chạy lệnh trực tiếp
-            }
+            let _ = child.wait();
         }
-    }
+    });
 
-    // 2. Fallback: Chạy trực tiếp binary từ trường Exec trong .desktop file
-    let mut cmd = Command::new("sh");
-    cmd.arg("-c")
-        .arg(format!("nohup {} >/dev/null 2>&1 &", app.exec))
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    inject_live_env(&mut cmd);
-    cmd.spawn().is_ok()
+    true
 }
 
 /// Helper chạy ydotool (cần ydotoold) hoặc xdotool (trên X11)

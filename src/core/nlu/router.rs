@@ -405,11 +405,20 @@ fn fast_path_nlu_internal(
         }
     }
 
-    // 11. Google Search
+    // 11. Google Search (chỉ mở tab trình duyệt nếu là lệnh mở tìm kiếm trực tiếp,
+    // không chặn các câu hỏi nhờ AI tra cứu đọc câu trả lời)
     if let Some(caps) = GOOGLE_SEARCH_RE.captures(&t) {
         if let Some(q) = caps.get(1) {
             let query = q.as_str().trim();
-            if !query.is_empty() && query != "thông tin" {
+            let is_explicit_google = t.contains("google");
+            let is_conversational_qa = [
+                "xem ", "là ai", "là gì", "năm nào", "bao nhiêu", "thế nào",
+                "tại sao", "vì sao", "trả lời", "tóm tắt", "ngắn gọn", "giải thích",
+            ]
+            .iter()
+            .any(|&kw| t.contains(kw));
+
+            if !query.is_empty() && query != "thông tin" && (is_explicit_google || !is_conversational_qa) {
                 if !dry_run {
                     return (true, open_google_search(query));
                 }
@@ -780,5 +789,23 @@ mod tests {
         let (w2, rw2) = fast_path_nlu("mở canva", &app_index, true);
         assert!(w2, "Failed 'mở canva'");
         assert!(rw2.contains("Canva"));
+
+        // 4. Đảm bảo "mở github" mở đúng GitHub (không khớp nhầm RDNS io.github.*.cpu-x)
+        let (gh_ok, gh_rep) = fast_path_nlu("mở github", &app_index, true);
+        assert!(gh_ok, "Failed 'mở github'");
+        assert!(gh_rep.contains("GitHub"), "Expected GitHub, got: {}", gh_rep);
+
+        // 5. Đảm bảo cắt sạch âm đuôi One-Breath trước lệnh
+        let (ob_ok, ob_rep) = fast_path_nlu("xa mở youtube", &app_index, true);
+        assert!(ob_ok, "Failed 'xa mở youtube'");
+        assert!(ob_rep.contains("YouTube"), "Expected YouTube, got: {}", ob_rep);
+
+        // 6. Đảm bảo câu hỏi tra cứu tri thức nhường sang Deep-Path LLM + search_web thay vì mở tab Google mù quáng
+        let (qa_handled, _) = fast_path_nlu("tra cứu xem ngôn ngữ Rust do ai tạo ra", &app_index, true);
+        assert!(!qa_handled, "Conversational Q&A should route to Deep-Path LLM");
+
+        let (gg_handled, gg_rep) = fast_path_nlu("tìm giá vàng trên google", &app_index, true);
+        assert!(gg_handled);
+        assert!(gg_rep.contains("Google"));
     }
 }

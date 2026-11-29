@@ -1,3 +1,4 @@
+use crate::ai::ollama::BackendKind;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use std::sync::RwLock;
@@ -58,6 +59,8 @@ pub struct ChatOptions {
 }
 
 struct CachedModels {
+    backend: BackendKind,
+    endpoint: String,
     models: Vec<ModelTagInfo>,
     last_fetched: Instant,
 }
@@ -74,7 +77,7 @@ impl ModelRouter {
         Self {
             ollama_url: ollama_url.trim_end_matches('/').to_string(),
             client: Client::builder()
-                .timeout(Duration::from_secs(3))
+                .timeout(Duration::from_millis(1500))
                 .build()
                 .unwrap_or_default(),
             cache: RwLock::new(None),
@@ -82,45 +85,94 @@ impl ModelRouter {
         }
     }
 
-    /// Lấy danh sách các model hiện có trong Ollama với cache 30s
-    pub async fn get_available_models(&self) -> Vec<ModelTagInfo> {
+    async fn probe_ollama_tags(&self) -> Option<Vec<ModelTagInfo>> {
+        let url = format!("{}/api/tags", self.ollama_url);
+        let resp = self.client.get(&url).send().await.ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let body = resp.json::<TagsResponse>().await.ok()?;
+        Some(body.models.unwrap_or_default())
+    }
+
+    /// Tự động phát hiện backend Ollama khả dụng (tự đánh thức Docker container 'ollama' nếu đang tắt)
+    pub async fn resolve_active_backend(&self) -> (BackendKind, String, Vec<ModelTagInfo>) {
         if let Ok(guard) = self.cache.read() {
             if let Some(cached) = guard.as_ref() {
                 if cached.last_fetched.elapsed() < self.ttl && !cached.models.is_empty() {
-                    return cached.models.clone();
+                    return (
+                        cached.backend,
+                        cached.endpoint.clone(),
+                        cached.models.clone(),
+                    );
                 }
             }
         }
 
-        let url = format!("{}/api/tags", self.ollama_url);
-        let models = match self.client.get(&url).send().await {
-            Ok(resp) if resp.status().is_success() => {
-                if let Ok(body) = resp.json::<TagsResponse>().await {
-                    body.models.unwrap_or_default()
-                } else {
-                    Vec::new()
-                }
-            }
-            _ => Vec::new(),
-        };
-
-        if !models.is_empty() {
-            if let Ok(mut guard) = self.cache.write() {
-                *guard = Some(CachedModels {
-                    models: models.clone(),
-                    last_fetched: Instant::now(),
-                });
+        // 1. Thử Ollama gốc (không kết nối sang LM Studio)
+        if let Some(models) = self.probe_ollama_tags().await {
+            if !models.is_empty() {
+                self.store_cache(BackendKind::Ollama, &self.ollama_url, &models);
+                return (BackendKind::Ollama, self.ollama_url.clone(), models);
             }
         }
 
-        models
+        // 2. Nếu Ollama tắt -> tự đánh thức Docker container 'ollama' (model tự giải phóng VRAM sau 3 phút idle)
+        let started = tokio::task::spawn_blocking(|| {
+            std::process::Command::new("docker")
+                .args(["start", "ollama"])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+        })
+        .await
+        .unwrap_or(false);
+
+        if started {
+            println!("🐳 Đã đánh thức container 'ollama' để phục vụ câu hỏi AI...");
+            for _ in 0..16 {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                if let Some(models) = self.probe_ollama_tags().await {
+                    if !models.is_empty() {
+                        self.store_cache(BackendKind::Ollama, &self.ollama_url, &models);
+                        return (BackendKind::Ollama, self.ollama_url.clone(), models);
+                    }
+                }
+            }
+        }
+
+        (BackendKind::Ollama, self.ollama_url.clone(), Vec::new())
+    }
+
+    fn store_cache(&self, backend: BackendKind, endpoint: &str, models: &[ModelTagInfo]) {
+        if let Ok(mut guard) = self.cache.write() {
+            *guard = Some(CachedModels {
+                backend,
+                endpoint: endpoint.to_string(),
+                models: models.to_vec(),
+                last_fetched: Instant::now(),
+            });
+        }
+    }
+
+    /// Lấy danh sách các model hiện có với cache 30s
+    pub async fn get_available_models(&self) -> Vec<ModelTagInfo> {
+        self.resolve_active_backend().await.2
     }
 
     /// Tự động phát hiện vai trò của câu hỏi dựa trên từ khóa ngữ nghĩa
     pub fn detect_role(&self, prompt: &str) -> TaskRole {
         let p_low = prompt.to_lowercase();
 
-        // 1. Kiểm tra tác vụ lập trình / kỹ thuật
+        let is_factual_trivia = [
+            "do ai", "là ai", "năm nào", "khi nào", "ra đời", "ra mắt", "tra cứu",
+        ]
+        .iter()
+        .any(|&kw| p_low.contains(kw));
+
+        // 1. Kiểm tra tác vụ lập trình / kỹ thuật (trừ câu hỏi kiến thức thường thức)
         let coder_keywords = [
             "code", "lập trình", "viết code", "viết hàm", "viết script", "thuật toán",
             "debug", "sửa lỗi", "syntax", "python", "rust", "javascript", "typescript",
@@ -128,7 +180,7 @@ impl ModelRouter {
             "shell", "regex", "hàm", "function", "class", "struct", "async", "api",
             "endpoint", "terminal", "compile", "biên dịch", "json", "html", "css",
         ];
-        if coder_keywords.iter().any(|&kw| p_low.contains(kw)) {
+        if !is_factual_trivia && coder_keywords.iter().any(|&kw| p_low.contains(kw)) {
             return TaskRole::Coder;
         }
 
@@ -228,6 +280,24 @@ impl ModelRouter {
         }
     }
 
+    /// Định tuyến từ câu hỏi, trả về luôn backend khả dụng (Ollama hoặc LM Studio)
+    pub async fn route_prompt_with_backend(
+        &self,
+        prompt: &str,
+        force_deep: bool,
+        default_fallback: &str,
+    ) -> (BackendKind, String, String, TaskRole, ChatOptions) {
+        let role = if force_deep {
+            TaskRole::Reasoning
+        } else {
+            self.detect_role(prompt)
+        };
+        let (backend, endpoint, available) = self.resolve_active_backend().await;
+        let (model, resolved_role, options) =
+            self.resolve_best_model(role, &available, default_fallback);
+        (backend, endpoint, model, resolved_role, options)
+    }
+
     /// Định tuyến từ câu hỏi, cho phép ép chế độ Suy luận sâu từ UI
     pub async fn route_prompt_with_deep(
         &self,
@@ -298,25 +368,25 @@ impl ModelRouter {
             TaskRole::Reasoning => ChatOptions {
                 temperature: Some(0.6),
                 num_predict: Some(if is_thinking { 2048 } else { 1024 }),
-                num_ctx: Some(2048),
+                num_ctx: Some(4096),
                 top_p: Some(0.95),
             },
             TaskRole::Coder => ChatOptions {
                 temperature: Some(0.2), // Nhiệt độ thấp cho kết quả chính xác, chuẩn cú pháp
                 num_predict: Some(1200),
-                num_ctx: Some(2048),
+                num_ctx: Some(4096),
                 top_p: Some(0.9),
             },
             TaskRole::Fast => ChatOptions {
-                temperature: Some(0.3),
+                temperature: Some(0.4),
                 num_predict: Some(512), // Đủ dài cho câu trả lời tự nhiên và đầy đủ ý
-                num_ctx: Some(2048),
+                num_ctx: Some(4096),
                 top_p: Some(0.9),
             },
             TaskRole::General => ChatOptions {
                 temperature: Some(0.4),
                 num_predict: Some(768),
-                num_ctx: Some(2048),
+                num_ctx: Some(4096),
                 top_p: Some(0.9),
             },
         }

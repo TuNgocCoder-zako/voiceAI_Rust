@@ -1,0 +1,16 @@
+{
+  "name": "Voice AI Quick Toggle",
+  "description": "Nút bật/tắt nhanh Voice AI Assistant trong GNOME Quick Settings để tiết kiệm VRAM.",
+  "uuid": "voice-ai-toggle@ngoctu",
+  "shell-version": [
+    "45",
+    "46",
+    "47",
+    "48",
+    "49",
+    "50",
+    "50.1",
+    "51"
+  ],
+  "version": 1
+}

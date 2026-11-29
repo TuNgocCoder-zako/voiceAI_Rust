@@ -190,31 +190,55 @@ pub fn detect_internal_mic_card() -> String {
 
 pub fn ensure_mic_levels() {
     let card = detect_internal_mic_card();
+    let mut echo_cancel_ids: Vec<String> = Vec::new();
 
-    // 1. Cấu hình volume PipeWire cho micro cơ sở (Built-in Audio)
+    // 1. Cấu hình volume PipeWire cho micro cơ sở (Built-in Audio) & tìm node EchoCancel_Source
     // Mức 0.20 tương ứng khoảng +18dB trên ALSA, vừa đủ thu nhạy mà tuyệt đối không kích hoạt Boost làm rè
     if let Ok(out) = Command::new("wpctl").arg("status").output() {
         if let Ok(text) = String::from_utf8(out.stdout) {
             let mut in_sources = false;
+            let mut in_filters = false;
             for line in text.lines() {
                 if line.contains("Sources:") {
                     in_sources = true;
+                    in_filters = false;
                     continue;
                 }
-                if in_sources && (line.contains("Filters:") || line.contains("Streams:") || line.contains("Sinks:") || line.contains("Video")) {
+                if line.contains("Filters:") {
                     in_sources = false;
+                    in_filters = true;
+                    continue;
                 }
+                if line.contains("Streams:") || line.contains("Sinks:") || line.contains("Video") || line.contains("Settings") {
+                    in_sources = false;
+                    in_filters = false;
+                }
+
+                let extract_id = |l: &str| -> Option<String> {
+                    l.split('.').next().and_then(|token| {
+                        let id = token.trim().trim_start_matches(|c: char| !c.is_ascii_digit());
+                        if !id.is_empty() && id.chars().all(|c| c.is_ascii_digit()) {
+                            Some(id.to_string())
+                        } else {
+                            None
+                        }
+                    })
+                };
+
+                if (in_sources || in_filters) && (line.contains("EchoCancel_Source") || line.contains("VoiceAI Mic")) {
+                    if let Some(id) = extract_id(line) {
+                        echo_cancel_ids.push(id);
+                    }
+                    continue;
+                }
+
                 if in_sources && line.contains("[vol:") {
-                    // Bỏ qua nguồn EchoCancel hoặc VoiceAI để không kéo ngược volume của EchoCancel xuống
                     if line.contains("EchoCancel") || line.contains("VoiceAI") {
                         continue;
                     }
-                    if let Some(token) = line.split('.').next() {
-                        let id = token.trim().trim_start_matches(|c: char| !c.is_ascii_digit());
-                        if !id.is_empty() && id.chars().all(|c| c.is_ascii_digit()) {
-                            let _ = Command::new("wpctl").args(["set-volume", id, "0.20"]).output();
-                            let _ = Command::new("wpctl").args(["set-mute", id, "0"]).output();
-                        }
+                    if let Some(id) = extract_id(line) {
+                        let _ = Command::new("wpctl").args(["set-volume", &id, "0.20"]).output();
+                        let _ = Command::new("wpctl").args(["set-mute", &id, "0"]).output();
                     }
                 }
             }
@@ -229,10 +253,11 @@ pub fn ensure_mic_levels() {
         .args(["-c", &card, "sset", "Capture", "40"])
         .output();
 
-    // 3. Đồng bộ mức âm lượng 1.0 và bỏ mute cho PipeWire EchoCancel_Source
-    let _ = Command::new("wpctl")
-        .args(["set-volume", "@DEFAULT_AUDIO_SOURCE@", "1.0"])
-        .output();
+    // 3. CHỈ đồng bộ mức âm lượng 1.0 cho node ảo EchoCancel_Source (không đè @DEFAULT_AUDIO_SOURCE@ nếu nó là mic vật lý)
+    for id in echo_cancel_ids {
+        let _ = Command::new("wpctl").args(["set-volume", &id, "1.0"]).output();
+        let _ = Command::new("wpctl").args(["set-mute", &id, "0"]).output();
+    }
     let _ = Command::new("wpctl")
         .args(["set-mute", "@DEFAULT_AUDIO_SOURCE@", "0"])
         .output();

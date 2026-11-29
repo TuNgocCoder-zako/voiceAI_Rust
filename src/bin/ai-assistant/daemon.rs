@@ -17,7 +17,7 @@ pub async fn run_daemon(ctx: AppContext) -> Result<(), Box<dyn std::error::Error
     if let Err(e) = ctx.whisper.preload() {
         eprintln!("⚠️ Chưa nạp sẵn được Whisper RAM: {}", e);
     }
-    println!("🎧 Đang túc trực lắng nghe từ khóa: 'Alexa', 'Trợ lý ơi', 'Hey Jarvis'...");
+    println!("🎧 Đang khởi tạo bộ lắng nghe từ khóa ('Alexa', 'Hey Jarvis' qua ONNX; 'Trợ lý ơi' ở chế độ Whisper dự phòng)...");
 
     let (action_tx, mut action_rx) = tokio::sync::mpsc::channel::<ActionRequest>(64);
 
