@@ -357,6 +357,42 @@ impl ContinuousAudioStream {
         self.agc.reset();
     }
 
+    fn drain_consumer_to_pending(&mut self) -> usize {
+        let mut raw_buf = [0.0f32; 512];
+        let mut resampled = Vec::with_capacity(512);
+        let mut total = 0usize;
+        loop {
+            let n = self.consumer.pop_slice(&mut raw_buf);
+            if n == 0 {
+                break;
+            }
+            total += n;
+            resampled.clear();
+            for &s in &raw_buf[..n] {
+                self.resampler.push_sample(s, &mut resampled);
+            }
+            for &s16 in &resampled {
+                let clean = self.hpf.process_sample_f32(s16);
+                self.pending_16k.push_back(clean);
+            }
+        }
+        total
+    }
+
+    /// Đọc không chặn đúng `out.len()` mẫu nếu đã sẵn sàng trong ring buffer; trả về false ngay nếu chưa đủ.
+    pub fn try_read_exact_f32(&mut self, out: &mut [f32]) -> bool {
+        if self.pending_16k.len() < out.len() {
+            let _ = self.drain_consumer_to_pending();
+        }
+        if self.pending_16k.len() < out.len() {
+            return false;
+        }
+        for slot in out.iter_mut() {
+            *slot = self.pending_16k.pop_front().unwrap_or(0.0);
+        }
+        true
+    }
+
     /// Trả về Ok(true) khi đọc đủ mẫu, Ok(false) khi bị ngắt bởi StateManager,
     /// Err khi luồng cpal không có dữ liệu quá 2 giây (cần khởi tạo lại).
     pub fn read_exact_f32_checked(
@@ -364,8 +400,6 @@ impl ContinuousAudioStream {
         out: &mut [f32],
         state_mgr: Option<&StateManager>,
     ) -> Result<bool, &'static str> {
-        let mut raw_buf = [0.0f32; 512];
-        let mut resampled = Vec::with_capacity(512);
         let mut stalled_ms: u32 = 0;
 
         while self.pending_16k.len() < out.len() {
@@ -375,8 +409,7 @@ impl ContinuousAudioStream {
                 }
             }
 
-            let n = self.consumer.pop_slice(&mut raw_buf);
-            if n == 0 {
+            if self.drain_consumer_to_pending() == 0 {
                 thread::sleep(Duration::from_millis(4));
                 stalled_ms += 4;
                 if stalled_ms >= 2000 {
@@ -384,16 +417,7 @@ impl ContinuousAudioStream {
                 }
                 continue;
             }
-
             stalled_ms = 0;
-            resampled.clear();
-            for &s in &raw_buf[..n] {
-                self.resampler.push_sample(s, &mut resampled);
-            }
-            for &s16 in &resampled {
-                let clean = self.hpf.process_sample_f32(s16);
-                self.pending_16k.push_back(clean);
-            }
         }
 
         for slot in out.iter_mut() {
@@ -480,6 +504,31 @@ impl AudioRecorder {
         if let Some(s) = guard.as_mut() {
             s.flush();
         }
+    }
+
+    /// Khởi tạo lại hoàn toàn luồng thu âm cpal (hữu ích ngay sau khi máy vừa tỉnh dậy từ Suspend/Sleep).
+    pub fn reinit_stream(&self) {
+        let mut guard = self.stream.lock().unwrap();
+        *guard = None;
+        match ContinuousAudioStream::start() {
+            Ok(s) => {
+                *guard = Some(s);
+            }
+            Err(e) => {
+                eprintln!("⚠️ [cpal]: Chưa thể khởi tạo lại thiết bị thu âm ngay lúc này: {}", e);
+            }
+        }
+    }
+
+    /// Đọc 1 khung f32 16kHz không chặn (phục vụ theo dõi Voice Barge-in trong tokio::select!).
+    pub fn try_read_frame_f32(&self, out: &mut [f32]) -> bool {
+        let Ok(mut guard) = self.stream.try_lock() else {
+            return false;
+        };
+        let Some(s) = guard.as_mut() else {
+            return false;
+        };
+        s.try_read_exact_f32(out)
     }
 
     /// Đọc 1 khung f32 16kHz (dùng trực tiếp cho Silero VAD 512 mẫu / openWakeWord 1280 mẫu ở Chặng 2.2)

@@ -22,8 +22,16 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         let socket_path = std::env::var("VOICE_AI_SOCKET")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
             .map(PathBuf::from)
-            .unwrap_or_else(|_| PathBuf::from(DEFAULT_SOCKET_PATH));
+            .unwrap_or_else(|| {
+                std::env::var("XDG_RUNTIME_DIR")
+                    .ok()
+                    .filter(|d| !d.trim().is_empty())
+                    .map(|d| PathBuf::from(d).join("voice_ai_state.sock"))
+                    .unwrap_or_else(|| PathBuf::from(DEFAULT_SOCKET_PATH))
+            });
 
         let ollama_url = std::env::var("OLLAMA_HOST")
             .unwrap_or_else(|_| DEFAULT_OLLAMA_URL.to_string())

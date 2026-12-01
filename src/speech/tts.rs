@@ -549,7 +549,7 @@ impl PiperTts {
                 }
             }
 
-            match rx.recv_timeout(Duration::from_millis(30)) {
+            match rx.recv_timeout(Duration::from_millis(15)) {
                 Ok(sentence) => {
                     let clean = sanitize_text_for_voice(&sentence);
                     if clean.is_empty() {
@@ -602,7 +602,7 @@ fn wait_with_interrupt(
     player: &mut Child,
     state_mgr: Option<&StateManager>,
 ) -> bool {
-    let check_interval = std::time::Duration::from_millis(25);
+    let check_interval = std::time::Duration::from_millis(10);
 
     loop {
         if let Some(mgr) = state_mgr {

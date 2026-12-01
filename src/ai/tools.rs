@@ -1,5 +1,6 @@
 use crate::ai::ollama::{ToolCall, ToolDefinition};
 use crate::config::Config;
+use crate::core::memory::MemoryManager;
 use crate::core::nlu::router::TIMER_MANAGER;
 use crate::speech::{
     adjust_voice_speed, list_available_voices_summary, set_voice_by_query, set_voice_speed,
@@ -16,11 +17,11 @@ use crate::tools::files::{
 };
 use crate::tools::system::{
     adjust_brightness, adjust_system_volume, format_system_volume_status, get_battery_info,
-    get_clipboard_content, get_cpu_info, get_current_media_track, get_network_speed_info,
-    get_system_hardware_info, get_system_volume_status, get_vietnamese_date, get_vietnamese_time,
-    lock_screen, media_next, media_pause, media_play, media_previous, request_lock_and_sleep,
-    set_asus_profile, set_bluetooth_state, set_system_mute, set_system_volume, set_wifi_state,
-    take_screenshot,
+    get_clipboard_content, get_cpu_info, get_current_media_track, get_disk_info,
+    get_network_speed_info, get_ram_info, get_system_hardware_info, get_system_volume_status,
+    get_uptime_info, get_vietnamese_date, get_vietnamese_time, lock_screen, media_next,
+    media_pause, media_play, media_previous, request_lock_and_sleep, set_asus_profile,
+    set_bluetooth_state, set_system_mute, set_system_volume, set_wifi_state, take_screenshot,
 };
 use crate::tools::web::{
     get_weather_info, open_google_search, open_url, open_youtube_search, search_web_live,
@@ -79,13 +80,13 @@ fn core_desktop_tool_definitions() -> Vec<ToolDefinition> {
         ),
         ToolDefinition::function(
             "get_system_info",
-            "Get current time, date, battery, CPU, RAM, network ping, volume, git status, docker ps, java, clipboard, or media track.",
+            "Get current time, date, battery, CPU, RAM, disk, uptime, overall hardware config, network ping, volume, git status, docker ps, java, clipboard, or media track.",
             json!({
                 "type": "object",
                 "properties": {
                     "topic": {
                         "type": "string",
-                        "enum": ["time", "date", "battery", "cpu", "hardware", "network", "volume", "git", "docker", "java", "clipboard", "media"]
+                        "enum": ["time", "date", "battery", "cpu", "ram", "disk", "uptime", "hardware", "network", "volume", "git", "docker", "java", "clipboard", "media"]
                     }
                 },
                 "required": ["topic"]
@@ -115,7 +116,7 @@ fn core_desktop_tool_definitions() -> Vec<ToolDefinition> {
         ),
         ToolDefinition::function(
             "set_timer_or_alarm",
-            "Create, check, or cancel a countdown timer or alarm.",
+            "Create, check, or cancel a countdown timer or alarm. Always use mode='check' when the user asks how much time is left or whether an earlier alarm/timer is about to ring (never guess using current time).",
             json!({
                 "type": "object",
                 "properties": {
@@ -141,6 +142,24 @@ fn core_desktop_tool_definitions() -> Vec<ToolDefinition> {
                     "voice": {
                         "type": "string",
                         "description": "Voice name, gender, or region when action is 'set_voice' (e.g. 'nam', 'nu', 'ngoc lan', 'quang huy', 'yen nhi', 'mien nam', 'thanh nien')."
+                    }
+                },
+                "required": ["action"]
+            }),
+        ),
+        ToolDefinition::function(
+            "manage_memory",
+            "Save, read, or delete persistent personal notes and long-term user facts across sessions.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["add_note", "read_notes", "delete_note", "clear_notes", "remember_fact", "list_facts", "forget_fact"]
+                    },
+                    "content": {
+                        "type": "string",
+                        "description": "Note text, fact text, keyword, or 1-based index when deleting/adding."
                     }
                 },
                 "required": ["action"]
@@ -437,6 +456,9 @@ pub async fn execute_tool_call(call: &ToolCall, app_index: &AppIndex) -> String 
                 "date" => get_vietnamese_date(),
                 "battery" => get_battery_info(),
                 "cpu" => get_cpu_info(),
+                "ram" => get_ram_info(),
+                "disk" => get_disk_info(),
+                "uptime" => get_uptime_info(),
                 "hardware" => get_system_hardware_info(),
                 "network" => get_network_speed_info(),
                 "volume" => format_system_volume_status(),
@@ -621,6 +643,30 @@ pub async fn execute_tool_call(call: &ToolCall, app_index: &AppIndex) -> String 
             })
             .await
             .unwrap_or_else(|_| "Lỗi khi xử lý xóa tệp.".to_string())
+        }
+
+        "manage_memory" => {
+            let action = args
+                .get("action")
+                .and_then(|v| v.as_str())
+                .unwrap_or("read_notes");
+            let content = args
+                .get("content")
+                .or_else(|| args.get("text"))
+                .or_else(|| args.get("target"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let mem = MemoryManager::global();
+            match action {
+                "add_note" => mem.add_note(content),
+                "read_notes" => mem.read_notes(),
+                "delete_note" => mem.remove_note(content),
+                "clear_notes" => mem.clear_notes(),
+                "remember_fact" => mem.add_fact(content),
+                "list_facts" => mem.list_facts(),
+                "forget_fact" => mem.forget_fact(content),
+                other => format!("Hành động bộ nhớ '{}' không được hỗ trợ.", other),
+            }
         }
 
         other => format!("Tool '{}' chưa được hỗ trợ.", other),

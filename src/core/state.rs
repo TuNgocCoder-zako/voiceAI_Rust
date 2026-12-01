@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::broadcast;
 
@@ -96,6 +96,7 @@ pub struct StateManager {
     enroll_trigger: Arc<AtomicBool>,
     owner_enrolled: Arc<AtomicBool>,
     enroll_progress: Arc<Mutex<(u8, u8)>>,
+    generation: Arc<AtomicU64>,
 }
 
 impl StateManager {
@@ -109,7 +110,16 @@ impl StateManager {
             enroll_trigger: Arc::new(AtomicBool::new(false)),
             owner_enrolled: Arc::new(AtomicBool::new(false)),
             enroll_progress: Arc::new(Mutex::new((0, 0))),
+            generation: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    pub fn current_generation(&self) -> u64 {
+        self.generation.load(Ordering::SeqCst)
+    }
+
+    pub fn bump_generation(&self) -> u64 {
+        self.generation.fetch_add(1, Ordering::SeqCst).saturating_add(1)
     }
 
     pub fn set_owner_enrolled(&self, enrolled: bool) {
@@ -218,14 +228,16 @@ impl StateManager {
         self.is_interrupted.load(Ordering::SeqCst)
     }
 
-    /// Đánh thức luồng thu âm ngay lập tức (dùng cho --trigger và --relisten)
+    /// Đánh thức luồng thu âm ngay lập tức (dùng cho --trigger, --relisten và Voice Barge-in)
     pub fn trigger_listen(&self) {
+        self.generation.fetch_add(1, Ordering::SeqCst);
         self.manual_trigger.store(true, Ordering::SeqCst);
         self.is_interrupted.store(true, Ordering::SeqCst);
     }
 
     /// Dừng mọi tác vụ đang nói / đang thu mà không mở lại mic
     pub fn stop_all(&self) {
+        self.generation.fetch_add(1, Ordering::SeqCst);
         self.manual_trigger.store(false, Ordering::SeqCst);
         self.enroll_trigger.store(false, Ordering::SeqCst);
         self.is_interrupted.store(true, Ordering::SeqCst);
@@ -233,6 +245,7 @@ impl StateManager {
 
     /// Yêu cầu bắt đầu quy trình đăng ký giọng nói chủ nhân (5 lần gọi Alexa)
     pub fn request_enroll(&self) {
+        self.generation.fetch_add(1, Ordering::SeqCst);
         self.manual_trigger.store(false, Ordering::SeqCst);
         self.enroll_trigger.store(true, Ordering::SeqCst);
         self.is_interrupted.store(true, Ordering::SeqCst);

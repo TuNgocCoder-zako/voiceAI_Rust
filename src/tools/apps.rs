@@ -378,16 +378,26 @@ pub(crate) fn inject_live_env(cmd: &mut Command) {
     }
 }
 
+fn resolve_binary_candidate(bin: &str) -> String {
+    if let Some(rest) = bin.strip_prefix("~/") {
+        if let Some(home) = dirs::home_dir() {
+            return home.join(rest).to_string_lossy().into_owned();
+        }
+    }
+    bin.to_string()
+}
+
 fn find_binary_fast(bin: &str) -> bool {
-    if bin.starts_with('/') {
-        return Path::new(bin).exists();
+    let resolved = resolve_binary_candidate(bin);
+    if resolved.starts_with('/') {
+        return Path::new(&resolved).exists();
     }
     let common_dirs = ["/usr/bin", "/usr/local/bin", "/snap/bin"];
-    if common_dirs.iter().any(|d| Path::new(d).join(bin).exists()) {
+    if common_dirs.iter().any(|d| Path::new(d).join(&resolved).exists()) {
         return true;
     }
     Command::new("which")
-        .arg(bin)
+        .arg(&resolved)
         .output()
         .map(|o| o.status.success())
         .unwrap_or(false)
@@ -420,7 +430,7 @@ pub fn try_launch_known_binary(target: &str) -> Option<String> {
             "libreoffice",
         ],
         "lm studio" | "lmstudio" => &[
-            "/home/ngoctu/Applications/LM-Studio.AppImage",
+            "~/Applications/LM-Studio.AppImage",
             "lmstudio",
         ],
         "aula" | "aula studio" | "bàn phím aula" | "f75" => &["aula-studio", "/usr/local/bin/f75"],
@@ -437,7 +447,7 @@ pub fn try_launch_known_binary(target: &str) -> Option<String> {
 
     for &bin in candidates {
         if find_binary_fast(bin) {
-            let bin_owned = bin.to_string();
+            let bin_owned = resolve_binary_candidate(bin);
             std::thread::spawn(move || {
                 let mut cmd = Command::new("sh");
                 cmd.arg("-c")

@@ -54,3 +54,14 @@
   - Introduce `AppContext` to encapsulate shared `Arc` resources across pipeline and daemon functions.
   - Make `gtk4` an optional feature (`gtk-overlay`), enabling fast and lean default builds.
 - **Consequences**: Clean separation of concerns, faster build times, and maintainable codebase structure.
+
+## ADR-008: Voice AI v3.5 — Full-Duplex Barge-In, Long-Term Memory, Dynamic VRAM & Security Hardening
+- **Status**: accepted (2026-12-01)
+- **Context**: While v3.0 achieved sub-microsecond Fast-Path NLU and owner voice gating, several usability and resource gaps remained: full-duplex voice interruption during TTS, persistent personal memory in LLM prompts, GPU VRAM retention while idle, multi-clause Fast-Path chaining, post-suspend audio recovery, and IPC socket permissions.
+- **Decision**:
+  - **Voice Barge-In**: Non-blocking `try_read_frame_f32` ring-buffer probing lets `UnifiedWakeWordEngine` + `OwnerVoiceManager` listen during TTS playback (`EchoCancel_Source`), cancelling Piper (`10ms` interrupt poll) and switching directly to listening when the owner speaks the wake word.
+  - **Unified Persistent Memory**: Expose `MemoryManager::global()` (`memory.json` atomic saves) across Fast-Path NLU (`router.rs`), LLM tool calling (`manage_memory`), and System Prompt context injection.
+  - **Dynamic Whisper VRAM & Prompt Biasing**: Automatically feed desktop app hints into `WhisperEngine::set_context_hints` and reclaim Vulkan VRAM after idle periods via `unload_if_idle()` (`AI_ASSISTANT_WHISPER_IDLE_SECS`).
+  - **Compound Fast-Path & Suspend Recovery**: Split multi-action commands when every clause passes strict dry-run validation; automatically re-open `cpal` stream upon wall-clock sleep/resume jumps.
+  - **IPC Security**: Default IPC socket under `$XDG_RUNTIME_DIR/voice_ai_state.sock` with mode `0600`.
+- **Consequences**: Natural human-like interruption, personalized long-term recall, zero wasted VRAM during idle coding/gaming, and hardened local IPC access.

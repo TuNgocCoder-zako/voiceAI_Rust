@@ -56,10 +56,88 @@ if ! command -v cargo >/dev/null 2>&1; then
     echo "❌ Không tìm thấy 'cargo'. Vui lòng cài Rust (https://rustup.rs) trước." >&2
     exit 1
 fi
-if ! command -v curl >/dev/null 2>&1; then
-    echo "❌ Không tìm thấy 'curl' để tải mô hình AI." >&2
+
+MISSING_PKGS=()
+command -v curl >/dev/null 2>&1 || MISSING_PKGS+=("curl")
+command -v cmake >/dev/null 2>&1 || MISSING_PKGS+=("cmake")
+command -v pkg-config >/dev/null 2>&1 || MISSING_PKGS+=("pkg-config")
+(command -v cc >/dev/null 2>&1 || command -v gcc >/dev/null 2>&1) || MISSING_PKGS+=("build-essential")
+(pkg-config --exists alsa 2>/dev/null || [[ -f /usr/include/alsa/asoundlib.h ]]) || MISSING_PKGS+=("libasound2-dev")
+(pkg-config --exists openssl 2>/dev/null || [[ -f /usr/include/openssl/ssl.h ]]) || MISSING_PKGS+=("libssl-dev")
+
+if (( ${#MISSING_PKGS[@]} > 0 )); then
+    echo "❌ Thiếu thư viện/công cụ biên dịch hệ thống: ${MISSING_PKGS[*]}" >&2
+    echo "   Trên Ubuntu/Debian, hãy chạy lệnh sau rồi chạy lại ./setup.sh:" >&2
+    echo "   sudo apt update && sudo apt install -y ${MISSING_PKGS[*]}" >&2
     exit 1
 fi
+
+install_piper_if_missing() {
+    local piper_bin="${LOCAL_BIN}/piper"
+    local piper_dir="${HOME}/.local/lib/piper"
+    if [[ -x "$piper_bin" && -d "${piper_dir}/espeak-ng-data" ]]; then
+        return 0
+    fi
+    if [[ -x "${piper_dir}/piper" && -d "${piper_dir}/espeak-ng-data" ]]; then
+        mkdir -p "$LOCAL_BIN"
+        ln -sf "${piper_dir}/piper" "$piper_bin"
+        return 0
+    fi
+    local arch_raw
+    arch_raw="$(uname -m)"
+    local piper_arch=""
+    case "$arch_raw" in
+        x86_64|amd64) piper_arch="x86_64" ;;
+        aarch64|arm64) piper_arch="aarch64" ;;
+        *)
+            echo "⚠️ Kiến trúc CPU '${arch_raw}' chưa có gói Piper dựng sẵn; bỏ qua tự cài Piper TTS." >&2
+            return 0
+            ;;
+    esac
+    local piper_url="https://github.com/rhasspy/piper/releases/download/2023.11.14-2/piper_linux_${piper_arch}.tar.gz"
+    local tmp_tar="/tmp/piper_linux_${piper_arch}.tar.gz"
+    echo "⬇️  Chưa thấy Piper TTS — đang tải bộ phát âm Piper (${piper_arch})..."
+    if curl -fL --retry 3 --retry-delay 2 --progress-bar "$piper_url" -o "$tmp_tar"; then
+        mkdir -p "${HOME}/.local/lib" "$LOCAL_BIN"
+        rm -rf "${piper_dir}.old"
+        [[ -d "$piper_dir" ]] && mv "$piper_dir" "${piper_dir}.old"
+        if tar -xzf "$tmp_tar" -C "${HOME}/.local/lib"; then
+            rm -rf "${piper_dir}.old"
+            ln -sf "${piper_dir}/piper" "$piper_bin"
+            echo "✅ Đã cài Piper TTS vào ${piper_dir}"
+        else
+            [[ -d "${piper_dir}.old" ]] && mv "${piper_dir}.old" "$piper_dir"
+            echo "⚠️ Giải nén Piper TTS thất bại; trợ lý vẫn chạy nhưng sẽ không phát âm thanh." >&2
+        fi
+        rm -f "$tmp_tar"
+    else
+        rm -f "$tmp_tar"
+        echo "⚠️ Không tải được Piper TTS từ GitHub; trợ lý vẫn chạy nhưng sẽ không phát âm thanh." >&2
+    fi
+}
+
+detect_vulkan_gpu_index() {
+    if ! command -v vulkaninfo >/dev/null 2>&1; then
+        echo ""
+        return 0
+    fi
+    local summary
+    summary="$(vulkaninfo --summary 2>/dev/null || true)"
+    local discrete_idx
+    discrete_idx="$(printf '%s\n' "$summary" | awk '
+        /^GPU[0-9]+:/ { cur=$1; sub(/^GPU/, "", cur); sub(/:$/, "", cur) }
+        /PHYSICAL_DEVICE_TYPE_DISCRETE_GPU/ && cur != "" { print cur; exit }
+    ')"
+    if [[ -n "$discrete_idx" ]]; then
+        echo "$discrete_idx"
+        return 0
+    fi
+    if printf '%s\n' "$summary" | grep -q '^GPU0:'; then
+        echo "0"
+    else
+        echo ""
+    fi
+}
 
 download_if_missing() {
     local url="$1"
@@ -74,7 +152,8 @@ download_if_missing() {
     mv -f "$tmp" "$dest"
 }
 
-echo "1/5 Kiểm tra các mô hình AI cục bộ..."
+echo "1/5 Kiểm tra công cụ TTS & các mô hình AI cục bộ..."
+install_piper_if_missing
 download_if_missing \
     "https://github.com/snakers4/silero-vad/raw/master/src/silero_vad/data/silero_vad.onnx" \
     "models/vad/silero_vad.onnx"
@@ -106,7 +185,18 @@ if ! find models/piper -maxdepth 1 -name '*.onnx' -size +1M 2>/dev/null | grep -
 fi
 
 echo "2/5 Biên dịch bản phát hành (release)..."
-cargo build --release --bin ai-assistant
+HAS_VULKAN_BUILD=0
+if command -v glslc >/dev/null 2>&1 && (pkg-config --exists vulkan 2>/dev/null || [[ -f /usr/include/vulkan/vulkan.h ]]); then
+    HAS_VULKAN_BUILD=1
+fi
+
+if [[ "$HAS_VULKAN_BUILD" -eq 1 ]]; then
+    cargo build --release --bin ai-assistant
+else
+    echo "ℹ️ Chưa có Vulkan SDK (glslc / libvulkan-dev) — tự động biên dịch Whisper ở chế độ CPU."
+    echo "   (Nếu muốn tăng tốc GPU Vulkan sau này: sudo apt install -y libvulkan-dev glslc)"
+    cargo build --release --bin ai-assistant --no-default-features --features porcupine
+fi
 
 echo "3/5 Cài đặt lệnh ngắn (~/.local/bin/ai-assistant-rs và ~/.local/bin/ai-voice)..."
 mkdir -p "$LOCAL_BIN"
@@ -138,6 +228,15 @@ if [[ -z "$WHISPER_MODEL" ]]; then
     WHISPER_MODEL="$(find "${REPO_DIR}/models/whisper" -maxdepth 2 -name '*.bin' | head -n 1 || true)"
 fi
 
+VK_GPU_INDEX=""
+VK_ENV_LINE="# Whisper chạy chế độ CPU hoặc mặc định Vulkan"
+if [[ "$HAS_VULKAN_BUILD" -eq 1 ]]; then
+    VK_GPU_INDEX="$(detect_vulkan_gpu_index)"
+    if [[ -n "$VK_GPU_INDEX" ]]; then
+        VK_ENV_LINE="Environment=GGML_VK_VISIBLE_DEVICES=${VK_GPU_INDEX}"
+    fi
+fi
+
 echo "4/5 Cập nhật & khởi động systemd user service (voice-ai.service)..."
 if command -v systemctl >/dev/null 2>&1; then
     mkdir -p "$SYSTEMD_DIR"
@@ -156,7 +255,7 @@ ExecStart=${BIN_LINK}
 Restart=always
 RestartSec=3
 Environment=PATH=${LOCAL_BIN}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-Environment=GGML_VK_VISIBLE_DEVICES=1
+${VK_ENV_LINE}
 Environment=AI_ASSISTANT_WHISPER_GPU=0
 Environment=AI_ASSISTANT_WHISPER_MODEL=${WHISPER_MODEL}
 Environment=PICOVOICE_ACCESS_KEY=
@@ -188,6 +287,22 @@ fi
 
 if [[ ":${PATH}:" != *":${LOCAL_BIN}:"* ]]; then
     echo "💡 Gợi ý: Thêm 'export PATH=\"\$HOME/.local/bin:\$PATH\"' vào ~/.bashrc để dùng lệnh 'ai-voice' ở mọi thư mục."
+fi
+
+if ! command -v ollama >/dev/null 2>&1; then
+    echo "⚠️ Chưa cài 'ollama' (cần cho hỏi đáp LLM). Cài tại: https://ollama.com rồi chạy: ollama pull qwen3.8:2b"
+elif curl -sf http://localhost:11434/api/tags >/dev/null 2>&1; then
+    if ! ollama list 2>/dev/null | grep -q "qwen3.8:2b"; then
+        echo "💡 Chưa thấy model mặc định 'qwen3.8:2b' trong Ollama. Hãy chạy: ollama pull qwen3.8:2b"
+    fi
+fi
+
+if ! command -v wpctl >/dev/null 2>&1 || ! command -v pw-play >/dev/null 2>&1; then
+    echo "⚠️ Thiếu 'wpctl' hoặc 'pw-play' (PipeWire/WirePlumber) — tính năng âm lượng/phát âm thanh có thể không hoạt động."
+fi
+
+if ! command -v qs >/dev/null 2>&1 && ! command -v quickshell >/dev/null 2>&1; then
+    echo "ℹ️ Chưa cài 'quickshell' (qs) — trợ lý vẫn chạy nền nhưng không hiện thanh Dynamic Island Overlay."
 fi
 
 echo "🎉 Hoàn tất! Lệnh nhanh: 'ai-voice' (đăng ký giọng), 'ai-voice voice-status' (kiểm tra), 'ai-voice status' (trạng thái)."

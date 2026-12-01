@@ -25,7 +25,7 @@ pub enum CliCommand {
 #[derive(Parser, Debug)]
 #[command(name = "ai-assistant")]
 #[command(author = "TuNgocCoder <tudm.dev@gmail.com>")]
-#[command(version = "3.0.0")]
+#[command(version = "3.5.0")]
 #[command(about = "High-Performance Local Voice AI Assistant Daemon for Ubuntu (Rust)")]
 pub struct Args {
     #[command(subcommand)]
@@ -113,16 +113,20 @@ impl AppContext {
     pub fn new(config: Config, model_override: Option<String>) -> Self {
         let ollama = Arc::new(OllamaClient::new(&config.ollama_url, &config.model));
         let model_router = Arc::new(ModelRouter::new(&config.ollama_url));
+        let app_index = Arc::new(build_app_index());
+        let whisper = Arc::new(WhisperEngine::new());
+        let app_hints: Vec<String> = app_index.values().map(|a| a.name.clone()).collect();
+        whisper.set_context_hints(&app_hints);
         let mut mgr = OwnerVoiceManager::load_default();
         let enrolled = mgr.is_enrolled_active();
         let state_manager = StateManager::new();
         state_manager.set_owner_enrolled(enrolled);
         Self {
             config,
-            app_index: Arc::new(build_app_index()),
+            app_index,
             tts: Arc::new(PiperTts::new()),
             recorder: Arc::new(AudioRecorder::new()),
-            whisper: Arc::new(WhisperEngine::new()),
+            whisper,
             owner_voice: Arc::new(Mutex::new(mgr)),
             ollama,
             model_router,

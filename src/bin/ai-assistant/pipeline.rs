@@ -1,8 +1,10 @@
 use super::context::AppContext;
+use std::collections::VecDeque;
 use std::io::{self, Write};
 use std::time::Instant;
 use voice_ai::audio::{
-    detect_wake_word, extract_voiced_speech_i16, AudioRecorder, SileroVad, VerifyOutcome,
+    detect_wake_word, extract_active_speech_from_frames, extract_voiced_speech_i16,
+    AudioRecorder, SileroVad, UnifiedWakeWordEngine, VerifyOutcome,
 };
 use voice_ai::core::nlu::fast_path_nlu;
 use voice_ai::core::nlu::router::is_sensitive_voice_command;
@@ -12,6 +14,13 @@ use voice_ai::speech::{play_chime, ChimeType, SentenceStreamSplitter};
 /// Bật chế độ trò chuyện liên tục sau khi trợ lý trả lời xong (mặc định bật; tắt qua `AI_ASSISTANT_CONTINUOUS_CHAT=0`).
 pub fn is_continuous_chat_enabled() -> bool {
     std::env::var("AI_ASSISTANT_CONTINUOUS_CHAT")
+        .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+        .unwrap_or(true)
+}
+
+/// Bật ngắt lời bằng giọng nói chủ nhân ngay khi loa TTS đang phát (mặc định bật; tắt qua `AI_ASSISTANT_BARGE_IN=0`).
+pub fn is_barge_in_enabled() -> bool {
+    std::env::var("AI_ASSISTANT_BARGE_IN")
         .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
         .unwrap_or(true)
 }
@@ -56,8 +65,9 @@ pub async fn finalize_audio_and_power(
         tokio::time::sleep(tokio::time::Duration::from_millis(220)).await;
         let started_at = Instant::now();
         let _ = tokio::task::spawn_blocking(voice_ai::tools::system::lock_and_sleep_now).await;
-        // Khi máy vừa tỉnh dậy từ suspend, ép lại mức gain sạch của micro đề phòng codec reset
+        // Khi máy vừa tỉnh dậy từ suspend, khởi tạo lại luồng cpal & ép mức gain micro sạch
         if started_at.elapsed() >= std::time::Duration::from_secs(2) {
+            ctx.recorder.reinit_stream();
             std::thread::spawn(crate::platform::ensure_mic_levels);
         }
     } else {
@@ -135,9 +145,122 @@ async fn finish_idle_if_needed(ctx: &AppContext, update_ui: bool) {
         && !ctx.state_manager.has_manual_trigger()
         && !ctx.state_manager.has_enroll_trigger()
         && !ctx.tts.is_speaking()
+        && !matches!(
+            ctx.state_manager.get_state_sync(),
+            AssistantState::Listening | AssistantState::Enrolling
+        )
     {
         ctx.state_manager.set_state(AssistantState::Idle, None).await;
     }
+}
+
+pub fn poll_barge_in_step(
+    ctx: &AppContext,
+    wake_ring: &mut VecDeque<([f32; SileroVad::CHUNK_SAMPLES], f32)>,
+    mut silero_vad: Option<&mut SileroVad>,
+    wake_engine: Option<&mut UnifiedWakeWordEngine>,
+    was_busy: &mut bool,
+) -> Option<(String, f32)> {
+    if !is_barge_in_enabled() {
+        return None;
+    }
+    let speaking = ctx.tts.is_speaking();
+    let state = ctx.state_manager.get_state_sync();
+    let active_busy = speaking || state == AssistantState::Thinking;
+    if !active_busy {
+        if *was_busy {
+            *was_busy = false;
+            wake_ring.clear();
+            if let Some(eng) = wake_engine {
+                eng.reset();
+            }
+            if let Some(v) = silero_vad {
+                v.reset();
+            }
+        }
+        return None;
+    }
+
+    if !*was_busy {
+        *was_busy = true;
+        wake_ring.clear();
+        if let Some(v) = silero_vad.as_deref_mut() {
+            v.reset();
+        }
+        ctx.recorder.flush();
+    }
+
+    let engine = wake_engine?;
+    if !ctx.owner_voice.lock().unwrap().is_enrolled_active() {
+        return None;
+    }
+
+    let mut frame_512 = [0.0f32; SileroVad::CHUNK_SAMPLES];
+    while ctx.recorder.try_read_frame_f32(&mut frame_512) {
+        let vad_prob = silero_vad
+            .as_deref_mut()
+            .and_then(|v| v.process_chunk(&frame_512).ok())
+            .unwrap_or(1.0);
+        if wake_ring.len() >= 60 {
+            wake_ring.pop_front();
+        }
+        wake_ring.push_back((frame_512, vad_prob));
+
+        if let Ok(res) = engine.process_frame_512(&frame_512, vad_prob, speaking) {
+            if let Some(hit) = res.detected {
+                if hit.score < res.active_threshold + 0.02 {
+                    engine.cancel_cooldown();
+                    continue;
+                }
+                let clip = extract_active_speech_from_frames(wake_ring.make_contiguous());
+                let outcome = ctx
+                    .owner_voice
+                    .lock()
+                    .unwrap()
+                    .verify_samples_f32(&clip, false, false);
+                if let VerifyOutcome::Accepted { score, .. } = outcome {
+                    println!(
+                        "🎙️ [Barge-In]: Chủ nhân ngắt lời ({}: {}, wake={:.2}, voice={:.3})!",
+                        hit.backend,
+                        hit.wake_word.name(),
+                        hit.score,
+                        score
+                    );
+                    wake_ring.clear();
+                    return Some((
+                        format!("Barge-In {}: {}", hit.backend, hit.wake_word.name()),
+                        score,
+                    ));
+                }
+                engine.cancel_cooldown();
+                wake_ring.clear();
+            }
+        }
+    }
+    None
+}
+
+pub async fn wait_barge_in_cleanup(
+    ctx: &AppContext,
+    silero_vad: Option<&mut SileroVad>,
+    wake_engine: Option<&mut UnifiedWakeWordEngine>,
+) {
+    for _ in 0..15 {
+        if !ctx.tts.is_speaking() {
+            break;
+        }
+        tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
+    }
+    ctx.state_manager.take_manual_trigger();
+    ctx.state_manager.reset_interrupt();
+    if let Some(eng) = wake_engine {
+        eng.reset();
+    }
+    if let Some(v) = silero_vad {
+        v.reset();
+    }
+    tokio::time::sleep(tokio::time::Duration::from_millis(60)).await;
+    ctx.recorder.flush();
 }
 
 pub fn evaluate_mic_entrance_outcome(
@@ -198,7 +321,12 @@ pub fn verify_mic_entrance_speech(
 ) -> bool {
     let outcome = {
         let mut mgr = ctx.owner_voice.lock().unwrap();
-        mgr.verify_voiced_f32(voiced_samples, true, stage1_score)
+        mgr.verify_voiced_f32_with_mode(
+            voiced_samples,
+            true,
+            stage1_score,
+            allow_short_one_breath,
+        )
     };
     evaluate_mic_entrance_outcome(outcome, stage1_score, label, allow_short_one_breath)
 }
@@ -442,14 +570,81 @@ async fn listen_and_transcribe_turn(
     }
 }
 
+enum CommandBargeOutcome {
+    Completed(bool),
+    BargedIn { label: String, stage1_score: f32 },
+}
+
+async fn run_command_with_bargein(
+    ctx: &AppContext,
+    query: &str,
+    update_ui: bool,
+    return_to_idle: bool,
+    mut silero_vad: Option<&mut SileroVad>,
+    mut wake_engine: Option<&mut UnifiedWakeWordEngine>,
+) -> CommandBargeOutcome {
+    let mut wake_ring = VecDeque::with_capacity(64);
+    let mut was_speaking = false;
+    let mut cmd_fut = std::pin::pin!(execute_voice_command_session(
+        ctx,
+        query,
+        update_ui,
+        return_to_idle
+    ));
+
+    loop {
+        tokio::select! {
+            biased;
+            completed = &mut cmd_fut => {
+                return CommandBargeOutcome::Completed(completed);
+            }
+            _ = tokio::time::sleep(tokio::time::Duration::from_millis(12)) => {
+                if let Some((label, s1)) = poll_barge_in_step(
+                    ctx,
+                    &mut wake_ring,
+                    silero_vad.as_deref_mut(),
+                    wake_engine.as_deref_mut(),
+                    &mut was_speaking,
+                ) {
+                    ctx.state_manager.trigger_listen();
+                    let _ = tokio::time::timeout(
+                        tokio::time::Duration::from_millis(160),
+                        &mut cmd_fut,
+                    )
+                    .await;
+                    wait_barge_in_cleanup(
+                        ctx,
+                        silero_vad.as_deref_mut(),
+                        wake_engine.as_deref_mut(),
+                    )
+                    .await;
+                    return CommandBargeOutcome::BargedIn {
+                        label,
+                        stage1_score: s1,
+                    };
+                }
+            }
+        }
+    }
+}
+
 pub async fn run_followup_session(
     ctx: &AppContext,
-    mut silero_vad: Option<&mut SileroVad>,
+    silero_vad: Option<&mut SileroVad>,
     stage1_score: Option<f32>,
 ) {
+    let _ = run_followup_session_with_bargein(ctx, silero_vad, None, stage1_score).await;
+}
+
+async fn run_followup_session_with_bargein(
+    ctx: &AppContext,
+    mut silero_vad: Option<&mut SileroVad>,
+    mut wake_engine: Option<&mut UnifiedWakeWordEngine>,
+    stage1_score: Option<f32>,
+) -> Option<(String, f32)> {
     if !is_continuous_chat_enabled() {
         finish_idle_if_needed(ctx, true).await;
-        return;
+        return None;
     }
 
     let wait_secs = followup_wait_secs();
@@ -483,15 +678,32 @@ pub async fn run_followup_session(
                     break;
                 }
 
-                let should_continue =
-                    execute_voice_command_session(ctx, &q, true, false).await;
-                if !should_continue || should_end_session_after_command(&q) {
-                    break;
+                match run_command_with_bargein(
+                    ctx,
+                    &q,
+                    true,
+                    false,
+                    silero_vad.as_deref_mut(),
+                    wake_engine.as_deref_mut(),
+                )
+                .await
+                {
+                    CommandBargeOutcome::Completed(should_continue) => {
+                        if !should_continue || should_end_session_after_command(&q) {
+                            break;
+                        }
+                    }
+                    CommandBargeOutcome::BargedIn {
+                        label: barge_label,
+                        stage1_score: barge_s1,
+                    } => {
+                        return Some((barge_label, barge_s1));
+                    }
                 }
             }
             TurnListenOutcome::VoiceRejected => {
                 notify_voice_mismatch_and_close(ctx, true).await;
-                return;
+                return None;
             }
             TurnListenOutcome::SilentOrEmpty
             | TurnListenOutcome::Interrupted
@@ -500,6 +712,7 @@ pub async fn run_followup_session(
     }
 
     finish_idle_if_needed(ctx, true).await;
+    None
 }
 
 pub async fn capture_and_handle_followup(
@@ -508,60 +721,110 @@ pub async fn capture_and_handle_followup(
     silero_vad: Option<&mut SileroVad>,
     allow_one_breath: bool,
 ) {
-    capture_and_handle_followup_with_stage1(ctx, source_label, silero_vad, allow_one_breath, None)
-        .await;
+    capture_and_handle_followup_with_bargein(
+        ctx,
+        source_label,
+        silero_vad,
+        None,
+        allow_one_breath,
+        None,
+    )
+    .await;
 }
 
-pub async fn capture_and_handle_followup_with_stage1(
+pub async fn capture_and_handle_followup_with_bargein(
     ctx: &AppContext,
     source_label: &str,
     mut silero_vad: Option<&mut SileroVad>,
+    mut wake_engine: Option<&mut UnifiedWakeWordEngine>,
     allow_one_breath: bool,
     stage1_score: Option<f32>,
 ) {
     let audio_focus = voice_ai::tools::system::AssistantAudioFocusGuard::acquire(true);
-    match listen_and_transcribe_turn(
-        ctx,
-        source_label,
-        silero_vad.as_deref_mut(),
-        allow_one_breath,
-        6.0,
-        false,
-        stage1_score,
-    )
-    .await
-    {
-        TurnListenOutcome::Command { text: q, voiced } => {
-            if is_exit_phrase(&q) {
-                speak_ui_line(ctx, "Dạ vâng, khi nào cần bạn cứ gọi tôi nhé.", true).await;
-                finish_idle_if_needed(ctx, true).await;
-            } else {
+    let mut cur_label = source_label.to_string();
+    let mut cur_allow_one_breath = allow_one_breath;
+    let mut cur_stage1 = stage1_score;
+
+    loop {
+        match listen_and_transcribe_turn(
+            ctx,
+            &cur_label,
+            silero_vad.as_deref_mut(),
+            cur_allow_one_breath,
+            6.0,
+            false,
+            cur_stage1,
+        )
+        .await
+        {
+            TurnListenOutcome::Command { text: q, voiced } => {
+                if is_exit_phrase(&q) {
+                    speak_ui_line(ctx, "Dạ vâng, khi nào cần bạn cứ gọi tôi nhé.", true).await;
+                    finish_idle_if_needed(ctx, true).await;
+                    break;
+                }
+
                 let keep_alive =
                     is_continuous_chat_enabled() && !should_end_session_after_command(&q);
-                let should_continue =
-                    execute_voice_command_session(ctx, &q, true, !keep_alive).await;
-                if should_continue && !is_sensitive_voice_command(&q) {
-                    if let Some(s1) = stage1_score {
-                        ctx.owner_voice
-                            .lock()
-                            .unwrap()
-                            .learn_owner_speech_f32(&voiced, s1);
+                match run_command_with_bargein(
+                    ctx,
+                    &q,
+                    true,
+                    !keep_alive,
+                    silero_vad.as_deref_mut(),
+                    wake_engine.as_deref_mut(),
+                )
+                .await
+                {
+                    CommandBargeOutcome::BargedIn {
+                        label: barge_label,
+                        stage1_score: barge_s1,
+                    } => {
+                        cur_label = barge_label;
+                        cur_allow_one_breath = true;
+                        cur_stage1 = Some(barge_s1);
+                        continue;
+                    }
+                    CommandBargeOutcome::Completed(should_continue) => {
+                        if should_continue && !is_sensitive_voice_command(&q) {
+                            if let Some(s1) = cur_stage1 {
+                                ctx.owner_voice
+                                    .lock()
+                                    .unwrap()
+                                    .learn_owner_speech_f32(&voiced, s1);
+                            }
+                        }
+                        if keep_alive && should_continue && !should_end_session_after_command(&q) {
+                            if let Some((barge_label, barge_s1)) = run_followup_session_with_bargein(
+                                ctx,
+                                silero_vad.as_deref_mut(),
+                                wake_engine.as_deref_mut(),
+                                cur_stage1,
+                            )
+                            .await
+                            {
+                                cur_label = barge_label;
+                                cur_allow_one_breath = true;
+                                cur_stage1 = Some(barge_s1);
+                                continue;
+                            }
+                        } else {
+                            finish_idle_if_needed(ctx, true).await;
+                        }
+                        break;
                     }
                 }
-                if keep_alive && should_continue && !should_end_session_after_command(&q) {
-                    run_followup_session(ctx, silero_vad, stage1_score).await;
-                } else {
-                    finish_idle_if_needed(ctx, true).await;
-                }
             }
-        }
-        TurnListenOutcome::VoiceRejected => {
-            notify_voice_mismatch_and_close(ctx, true).await;
-        }
-        TurnListenOutcome::SilentOrEmpty
-        | TurnListenOutcome::Interrupted
-        | TurnListenOutcome::Error => {
-            finish_idle_if_needed(ctx, true).await;
+            TurnListenOutcome::VoiceRejected => {
+                notify_voice_mismatch_and_close(ctx, true).await;
+                break;
+            }
+            TurnListenOutcome::SilentOrEmpty
+            | TurnListenOutcome::Interrupted
+            | TurnListenOutcome::Error => {
+                finish_idle_if_needed(ctx, true).await;
+                break;
+            }
         }
     }
     finalize_audio_and_power(ctx, audio_focus).await;
@@ -653,6 +916,7 @@ async fn execute_llm_query_with_idle(
     speak: bool,
     return_to_idle: bool,
 ) -> bool {
+    let start_gen = ctx.state_manager.current_generation();
     let should_presearch = voice_ai::tools::web::needs_proactive_web_search(prompt);
     let route_fut = async {
         if let Some(ref m) = ctx.model_override {
@@ -722,9 +986,21 @@ async fn execute_llm_query_with_idle(
         );
     }
 
+    let sys_prompt = {
+        let now_clock = chrono::Local::now().format("%H:%M").to_string();
+        let mem_ctx = voice_ai::core::memory::MemoryManager::global().format_system_context();
+        let timer_ctx = voice_ai::core::nlu::router::TIMER_MANAGER.active_system_context();
+        format!(
+            "{}\n[Ngữ cảnh thời gian thực]: Bây giờ là {}.{}{}",
+            voice_ai::ai::ollama::SYSTEM_PROMPT,
+            now_clock,
+            timer_ctx,
+            mem_ctx
+        )
+    };
     let mut messages = {
         let mut hist = ctx.history.lock().unwrap();
-        hist.build_messages(voice_ai::ai::ollama::SYSTEM_PROMPT, &effective_prompt)
+        hist.build_messages(&sys_prompt, &effective_prompt)
     };
     let tools = voice_ai::ai::contextual_tool_definitions(
         prompt,
@@ -733,8 +1009,8 @@ async fn execute_llm_query_with_idle(
     let low_prompt = prompt.to_lowercase();
     let might_need_local_tool = [
         "mở ", "bật ", "tắt ", "đóng ", "âm lượng", "độ sáng", "wifi", "bluetooth",
-        "hẹn giờ", "báo thức", "pin", "ram", "cpu", "chụp màn hình", "khóa màn hình", "khóa máy",
-        "tắt máy", "ngủ", "sleep", "suspend", "lock",
+        "hẹn giờ", "báo thức", "pin", "ram", "cpu", "ổ cứng", "đĩa cứng", "cấu hình", "uptime", "bật máy", "chụp màn hình", "khóa màn hình", "khóa máy",
+        "tắt máy", "ngủ", "sleep", "suspend", "lock", "ghi chú", "nhớ",
         "file", "tệp", "tập tin", "thư mục", "tài liệu", "tìm ", "đọc ", "tạo ", "sửa ",
         "đổi tên", "xóa ", "duyệt", "hủy", "giọng", "tốc độ đọc", "tốc độ nói",
     ]
@@ -1011,8 +1287,11 @@ async fn execute_llm_query_with_idle(
                 let _ = handle.await;
             }
 
-            let interrupted = update_ui && ctx.state_manager.is_interrupted();
-            if return_to_idle || interrupted {
+            let interrupted = (update_ui && ctx.state_manager.is_interrupted())
+                || ctx.state_manager.current_generation() != start_gen;
+            if (return_to_idle || interrupted)
+                && ctx.state_manager.current_generation() == start_gen
+            {
                 finish_idle_if_needed(ctx, update_ui).await;
             }
             !interrupted
@@ -1041,7 +1320,9 @@ async fn execute_llm_query_with_idle(
                 })
                 .await;
             }
-            finish_idle_if_needed(ctx, update_ui).await;
+            if ctx.state_manager.current_generation() == start_gen {
+                finish_idle_if_needed(ctx, update_ui).await;
+            }
             false
         }
     }

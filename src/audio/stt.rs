@@ -1,7 +1,14 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Mutex;
+use std::sync::{Mutex, RwLock};
+use std::time::{Duration, Instant};
 use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters, WhisperState};
+
+const BASE_WHISPER_PROMPT: &str = "Xin chào, bây giờ là mấy giờ, thời tiết hôm nay thế nào, \
+    mở YouTube, mở Google Chrome, mở Firefox, mở VS Code, mở Spotify, \
+    mở Facebook, mở GitHub, mở Zalo, mở Gmail, mở Terminal, \
+    tăng âm lượng, giảm âm lượng, tắt tiếng, tăng độ sáng, kiểm tra pin, hẹn giờ, \
+    khóa màn hình, tắt máy, cho máy đi ngủ, đăng ký giọng nói, duyệt xóa, hủy xóa, ghi chú, nhớ giúp tôi.";
 
 struct LoadedWhisper {
     _ctx: WhisperContext,
@@ -13,9 +20,22 @@ pub struct WhisperEngine {
     model_path: PathBuf,
     threads: usize,
     loaded: Mutex<Option<LoadedWhisper>>,
+    last_used: Mutex<Instant>,
+    dynamic_prompt: RwLock<String>,
 }
 
 impl WhisperEngine {
+    fn with_resolved(cli_path: PathBuf, model_path: PathBuf, threads: usize) -> Self {
+        Self {
+            cli_path,
+            model_path,
+            threads,
+            loaded: Mutex::new(None),
+            last_used: Mutex::new(Instant::now()),
+            dynamic_prompt: RwLock::new(BASE_WHISPER_PROMPT.to_string()),
+        }
+    }
+
     pub fn new() -> Self {
         let home = dirs::home_dir().unwrap_or_default();
         let base_dir = std::env::current_dir().unwrap_or_default();
@@ -46,12 +66,7 @@ impl WhisperEngine {
             .map(|n| (n.get() / 2).max(4).min(8))
             .unwrap_or(6);
 
-        Self {
-            cli_path,
-            model_path,
-            threads: num_cpus,
-            loaded: Mutex::new(None),
-        }
+        Self::with_resolved(cli_path, model_path, num_cpus)
     }
 
     /// Khởi tạo engine nhẹ (ưu tiên ggml-base) cho chế độ dự phòng khi chưa có ONNX
@@ -79,12 +94,58 @@ impl WhisperEngine {
             .map(|n| (n.get() / 2).max(4).min(8))
             .unwrap_or(6);
 
-        Self {
-            cli_path,
-            model_path,
-            threads: num_cpus,
-            loaded: Mutex::new(None),
+        Self::with_resolved(cli_path, model_path, num_cpus)
+    }
+
+    /// Bổ sung từ khóa tên ứng dụng trên máy vào Whisper Initial Prompt để nhận diện tên riêng chuẩn hơn.
+    pub fn set_context_hints(&self, app_names: &[String]) {
+        let mut additions = Vec::new();
+        for name in app_names {
+            let trimmed = name.trim();
+            if trimmed.len() >= 3
+                && trimmed.len() <= 28
+                && !BASE_WHISPER_PROMPT
+                    .to_lowercase()
+                    .contains(&trimmed.to_lowercase())
+                && !additions
+                    .iter()
+                    .any(|a: &String| a.eq_ignore_ascii_case(trimmed))
+            {
+                additions.push(trimmed.to_string());
+                if additions.len() >= 18 {
+                    break;
+                }
+            }
         }
+        if !additions.is_empty() {
+            let combined = format!("{}, mở {}.", BASE_WHISPER_PROMPT.trim_end_matches('.'), additions.join(", "));
+            if let Ok(mut guard) = self.dynamic_prompt.write() {
+                *guard = combined;
+            }
+        }
+    }
+
+    /// Giải phóng bộ nhớ VRAM/RAM của Whisper nếu nhàn rỗi quá `idle_secs` giây; trả về true nếu vừa giải phóng.
+    pub fn unload_if_idle(&self, idle_secs: u64) -> bool {
+        if idle_secs == 0 {
+            return false;
+        }
+        let Ok(last) = self.last_used.lock() else {
+            return false;
+        };
+        if last.elapsed() < Duration::from_secs(idle_secs) {
+            return false;
+        }
+        drop(last);
+
+        let Ok(mut guard) = self.loaded.lock() else {
+            return false;
+        };
+        if guard.is_some() {
+            *guard = None;
+            return true;
+        }
+        false
     }
 
     pub fn with_threads(mut self, threads: usize) -> Self {
@@ -132,6 +193,9 @@ impl WhisperEngine {
             );
             *guard = Some(LoadedWhisper { _ctx: ctx, state });
         }
+        if let Ok(mut last) = self.last_used.lock() {
+            *last = Instant::now();
+        }
         Ok(())
     }
 
@@ -145,6 +209,9 @@ impl WhisperEngine {
         }
 
         self.preload()?;
+        if let Ok(mut last) = self.last_used.lock() {
+            *last = Instant::now();
+        }
 
         let mut audio_f32 = vec![0.0f32; samples_i16.len()];
         whisper_rs::convert_integer_to_float_audio(samples_i16, &mut audio_f32)
@@ -154,10 +221,11 @@ impl WhisperEngine {
         let loaded = guard.as_mut().ok_or("WhisperState chưa sẵn sàng")?;
         let state = &mut loaded.state;
 
-        const WHISPER_PROMPT: &str = "Xin chào, bây giờ là mấy giờ, thời tiết hôm nay thế nào, \
-            mở YouTube, mở Google Chrome, mở Firefox, mở VS Code, mở Spotify, \
-            mở Facebook, mở GitHub, mở Zalo, mở Gmail, mở Terminal, \
-            tăng âm lượng, giảm âm lượng, tắt tiếng, tăng độ sáng, kiểm tra pin, hẹn giờ.";
+        let prompt_str = self
+            .dynamic_prompt
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| BASE_WHISPER_PROMPT.to_string());
 
         let is_turbo_or_large = self
             .model_path
@@ -179,7 +247,7 @@ impl WhisperEngine {
         params.set_n_threads(self.threads as i32);
         params.set_language(Some("vi"));
         params.set_translate(false);
-        params.set_initial_prompt(WHISPER_PROMPT);
+        params.set_initial_prompt(&prompt_str);
         params.set_no_context(true);
         params.set_single_segment(true);
         params.set_no_timestamps(true);

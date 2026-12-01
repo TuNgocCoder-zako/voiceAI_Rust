@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 pub const SPEAKER_SAMPLE_RATE: usize = 16000;
 pub const SPEAKER_MODEL_FILE: &str = "campplus_sv_zh_en_16k.onnx";
 pub const ENROLL_REQUIRED_SHOTS: usize = 5;
-pub const CURRENT_PROFILE_VERSION: u32 = 2;
+pub const CURRENT_PROFILE_VERSION: u32 = 3;
 
 const FRAME_LENGTH: usize = 400; // 25 ms @ 16 kHz
 const FRAME_SHIFT: usize = 160; // 10 ms @ 16 kHz
@@ -22,14 +22,17 @@ const LOW_FREQ_HZ: f64 = 20.0;
 const HIGH_FREQ_HZ: f64 = 7600.0;
 const PREEMPH_COEFF: f32 = 0.97;
 
-// Ngưỡng hiệu chuẩn thực tế cho gatekeeper micro thống nhất:
-// - Wake word ("Alexa" -> "Alexa"): cùng người ~0.67-0.75, người lạ/nhiễu ~0.16-0.24
-// - Lời nói tự nhiên qua micro (câu tiếng Việt dài): ~0.47-0.65 trước thích nghi, ~0.68-0.82 sau thích nghi speech_centroid
-pub const DEFAULT_VERIFY_THRESHOLD: f32 = 0.46;
+// Ngưỡng hiệu chuẩn thực tế từ log CAM++ tiếng Việt + tiếng Anh ngắn ("Alexa", "bye"):
+// - Wake word ("Alexa" -> "Alexa"): chủ nhân ~0.44-0.75, người lạ/nhiễu/loa TTS ~0.06-0.25
+// - Câu nói ngắn (< 1.0s voiced như "bye", "tạm biệt"): chủ nhân ~0.33-0.55
+// - Câu lệnh dài (>= 1.0s voiced): chủ nhân ~0.40-0.68
+pub const DEFAULT_VERIFY_THRESHOLD: f32 = 0.42;
 pub const DEFAULT_SENSITIVE_BOOST: f32 = 0.0;
-pub const DEFAULT_CROSS_PHRASE_SENSITIVE_THR: f32 = 0.36;
-pub const DEFAULT_MANUAL_CROSS_PHRASE_THR: f32 = 0.40;
-pub const DEFAULT_MATCHED_SENSITIVE_THR: f32 = 0.46;
+pub const DEFAULT_CROSS_PHRASE_SENSITIVE_THR: f32 = 0.35;
+pub const DEFAULT_MANUAL_CROSS_PHRASE_THR: f32 = 0.38;
+pub const DEFAULT_MATCHED_SENSITIVE_THR: f32 = 0.40;
+pub const DEFAULT_SHORT_SPEECH_THR: f32 = 0.33;
+pub const DEFAULT_ONE_BREATH_FLOOR: f32 = 0.28;
 const ADAPTIVE_MIN_MARGIN: f32 = 0.14;
 const ADAPTIVE_EMA_ALPHA: f32 = 0.05;
 const ADAPTIVE_ANCHOR_FLOOR: f32 = 0.88;
@@ -386,9 +389,9 @@ pub fn extract_voiced_speech_i16(
             let mut keep = vec![false; chunks.len()];
             for (idx, chunk) in chunks.iter().enumerate() {
                 let prob = v.process_chunk(chunk).unwrap_or(0.0);
-                if prob >= 0.22 {
-                    let s = idx.saturating_sub(2);
-                    let e = (idx + 2).min(chunks.len() - 1);
+                if prob >= 0.16 {
+                    let s = idx.saturating_sub(3);
+                    let e = (idx + 3).min(chunks.len() - 1);
                     for k in &mut keep[s..=e] {
                         *k = true;
                     }
@@ -397,7 +400,7 @@ pub fn extract_voiced_speech_i16(
             v.reset();
 
             let kept_count = keep.iter().filter(|&&b| b).count();
-            if kept_count >= 10 {
+            if kept_count >= 5 {
                 let mut voiced = Vec::with_capacity(kept_count * SileroVad::CHUNK_SAMPLES);
                 for (chunk, &ok) in chunks.iter().zip(keep.iter()) {
                     if ok {
@@ -547,7 +550,7 @@ fn trim_energy_edges(samples: &[f32]) -> &[f32] {
         }
         chunk_rms.push(rms);
     }
-    let thr = (max_rms * 0.14).max(0.008);
+    let thr = (max_rms * 0.28).max(0.025);
     let first = chunk_rms.iter().position(|&r| r >= thr);
     let last = chunk_rms.iter().rposition(|&r| r >= thr);
     match (first, last) {
@@ -823,6 +826,18 @@ impl OwnerVoiceManager {
         allow_adapt: bool,
         stage1_score: Option<f32>,
     ) -> VerifyOutcome {
+        self.verify_embedding_with_details(emb, speech_mode, allow_adapt, stage1_score, 0, false)
+    }
+
+    pub fn verify_embedding_with_details(
+        &mut self,
+        emb: &[f32],
+        speech_mode: bool,
+        allow_adapt: bool,
+        stage1_score: Option<f32>,
+        voiced_len: usize,
+        is_one_breath: bool,
+    ) -> VerifyOutcome {
         let Some(prof) = self.profile.as_mut() else {
             return VerifyOutcome::NotEnrolled;
         };
@@ -839,31 +854,43 @@ impl OwnerVoiceManager {
         let s_adapt = cosine_similarity(emb, &prof.adaptive_centroid);
         let s_anchor = cosine_similarity(emb, &prof.anchor_centroid);
         let s_wake = 0.75 * s_adapt + 0.25 * s_anchor;
+        let best_sample = prof
+            .sample_embeddings
+            .iter()
+            .map(|s| cosine_similarity(emb, s))
+            .fold(s_wake, f32::max);
+        let wake_ref = s_wake.max(0.92 * best_sample);
 
         let (score, thr) = if speech_mode {
             let has_speech_model = prof.speech_centroid.is_some() && prof.speech_updates >= 1;
-            if let Some(ref sc) = prof.speech_centroid {
+            let combined = if let Some(ref sc) = prof.speech_centroid {
                 let s_speech = cosine_similarity(emb, sc);
-                let combined = (0.75 * s_speech + 0.25 * s_wake).max(s_wake);
-                let target_thr = env_thr.unwrap_or(if has_speech_model {
-                    DEFAULT_MATCHED_SENSITIVE_THR
-                } else {
-                    DEFAULT_MANUAL_CROSS_PHRASE_THR
-                });
-                (combined, target_thr)
+                (0.70 * s_speech + 0.30 * wake_ref).max(wake_ref)
             } else {
-                // So khớp câu tiếng Việt trực tiếp với mẫu gốc "Alexa" -> bù chênh lệch ngữ âm chéo
-                let cross_thr = if let Some(env) = env_thr {
-                    (env - 0.08).max(0.30)
-                } else if stage1_score.unwrap_or(0.0) >= 0.60 {
-                    DEFAULT_CROSS_PHRASE_SENSITIVE_THR
+                wake_ref
+            };
+
+            let target_thr = if let Some(env) = env_thr {
+                (env - 0.08).max(0.28)
+            } else if is_one_breath && stage1_score.unwrap_or(0.0) >= base_thr {
+                DEFAULT_ONE_BREATH_FLOOR
+            } else if voiced_len > 0 && voiced_len < 16000 {
+                // Câu ngắn dưới 1 giây ("bye", "tạm biệt", "cảm ơn", lệnh ngắn 1-2 từ)
+                if stage1_score.unwrap_or(0.0) >= base_thr {
+                    0.30
                 } else {
-                    DEFAULT_MANUAL_CROSS_PHRASE_THR
-                };
-                (s_wake, cross_thr)
-            }
+                    DEFAULT_SHORT_SPEECH_THR
+                }
+            } else if has_speech_model {
+                DEFAULT_MATCHED_SENSITIVE_THR
+            } else if stage1_score.unwrap_or(0.0) >= 0.55 {
+                DEFAULT_CROSS_PHRASE_SENSITIVE_THR
+            } else {
+                DEFAULT_MANUAL_CROSS_PHRASE_THR
+            };
+            (combined, target_thr)
         } else {
-            (s_wake, base_thr)
+            (wake_ref, base_thr)
         };
 
         if score < thr {
@@ -933,8 +960,19 @@ impl OwnerVoiceManager {
     pub fn verify_voiced_f32(
         &mut self,
         voiced_16k: &[f32],
-        strict_sensitive: bool,
+        speech_mode: bool,
         stage1_score: Option<f32>,
+    ) -> VerifyOutcome {
+        self.verify_voiced_f32_with_mode(voiced_16k, speech_mode, stage1_score, false)
+    }
+
+    /// Xác thực trực tiếp trên đoạn voiced 16kHz f32 kèm thông tin độ dài & ngữ cảnh One-Breath.
+    pub fn verify_voiced_f32_with_mode(
+        &mut self,
+        voiced_16k: &[f32],
+        speech_mode: bool,
+        stage1_score: Option<f32>,
+        is_one_breath: bool,
     ) -> VerifyOutcome {
         if !self.is_enrolled_active() {
             return VerifyOutcome::NotEnrolled;
@@ -943,7 +981,14 @@ impl OwnerVoiceManager {
             Ok(v) => v,
             Err(err) => return VerifyOutcome::AudioError(err),
         };
-        self.verify_embedding_with_context(&emb, strict_sensitive, false, stage1_score)
+        self.verify_embedding_with_details(
+            &emb,
+            speech_mode,
+            false,
+            stage1_score,
+            voiced_16k.len(),
+            is_one_breath,
+        )
     }
 
     pub fn verify_samples_i16_with_vad(
@@ -961,12 +1006,12 @@ impl OwnerVoiceManager {
     }
 
     /// Tự động học thêm vector câu nói tiếng Việt tự nhiên của chủ nhân từ đoạn voiced 16kHz f32
-    /// sau khi Tầng 1 ("Alexa") đã xác thực tin cậy (`stage1_score >= 0.60`).
+    /// sau khi Tầng 1 ("Alexa") đã xác thực tin cậy (`stage1_score >= 0.48`).
     pub fn learn_owner_speech_f32(&mut self, voiced_16k: &[f32], stage1_score: f32) {
-        if stage1_score < 0.60 || !self.is_enrolled_active() {
+        if stage1_score < 0.48 || !self.is_enrolled_active() {
             return;
         }
-        if voiced_16k.len() < 9600 {
+        if voiced_16k.len() < 11200 {
             return;
         }
         let Ok(emb) = self.extract_embedding(voiced_16k) else {
@@ -975,7 +1020,7 @@ impl OwnerVoiceManager {
         let Some(prof) = self.profile.as_mut() else {
             return;
         };
-        if cosine_similarity(&emb, &prof.anchor_centroid) < 0.30 {
+        if cosine_similarity(&emb, &prof.anchor_centroid) < 0.32 {
             return;
         }
 
@@ -997,14 +1042,14 @@ impl OwnerVoiceManager {
     }
 
     /// Tự động học thêm vector câu nói tiếng Việt tự nhiên của chủ nhân
-    /// sau khi Tầng 1 ("Alexa") đã xác thực tin cậy (`stage1_score >= 0.60`).
+    /// sau khi Tầng 1 ("Alexa") đã xác thực tin cậy (`stage1_score >= 0.48`).
     pub fn learn_owner_speech_i16(
         &mut self,
         samples_i16: &[i16],
         vad: Option<&mut SileroVad>,
         stage1_score: f32,
     ) {
-        if stage1_score < 0.60 || !self.is_enrolled_active() {
+        if stage1_score < 0.48 || !self.is_enrolled_active() {
             return;
         }
         let voiced = extract_voiced_speech_i16(samples_i16, vad);
@@ -1282,6 +1327,23 @@ mod tests {
         ));
         assert!(matches!(
             mgr.verify_embedding_with_context(&stranger, true, false, None),
+            VerifyOutcome::Rejected { .. }
+        ));
+
+        // Câu ngắn dưới 1.0s ("bye", "tạm biệt") phải pass nhẹ nhàng, còn người lạ (0.25) bị chặn
+        assert!(matches!(
+            mgr.verify_embedding_with_details(&stranger, true, false, None, 10000, false),
+            VerifyOutcome::Rejected { .. }
+        ));
+        let mut short_owner = vec![0.0f32; 192];
+        short_owner[0] = 0.36;
+        short_owner[1] = (1.0f32 - 0.36 * 0.36).sqrt();
+        assert!(matches!(
+            mgr.verify_embedding_with_details(&short_owner, true, false, None, 10000, false),
+            VerifyOutcome::Accepted { threshold, .. } if (threshold - DEFAULT_SHORT_SPEECH_THR).abs() < 1e-5
+        ));
+        assert!(matches!(
+            mgr.verify_embedding_with_details(&stranger, true, false, Some(0.55), 8000, true),
             VerifyOutcome::Rejected { .. }
         ));
 

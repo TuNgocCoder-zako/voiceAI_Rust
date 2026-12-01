@@ -22,7 +22,6 @@ use std::sync::LazyLock;
 use unicode_normalization::UnicodeNormalization;
 
 pub static TIMER_MANAGER: LazyLock<TimerManager> = LazyLock::new(TimerManager::new);
-static MEMORY_MANAGER: LazyLock<MemoryManager> = LazyLock::new(MemoryManager::new);
 static GLOBAL_CONFIG: LazyLock<Config> = LazyLock::new(Config::default);
 
 static SIMPLE_MATH_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -34,7 +33,101 @@ pub fn fast_path_nlu(
     app_index: &AppIndex,
     dry_run: bool,
 ) -> (bool, String) {
-    fast_path_nlu_internal(user_text, app_index, dry_run, false)
+    let low = user_text.trim().to_lowercase();
+    let skip_compound = low.starts_with("ghi chú ")
+        || low.starts_with("nhớ ")
+        || low.starts_with("hãy nhớ ")
+        || low.starts_with("ghi nhớ ")
+        || low.starts_with("tìm ");
+    if !skip_compound {
+        // Ưu tiên tách lệnh ghép nhiều vế hợp lệ (vd: "tắt wifi rồi giảm âm lượng", "bật bluetooth và mở youtube")
+        if let Some((compound_ok, compound_rep)) =
+            try_compound_fast_path(user_text, app_index, dry_run)
+        {
+            if compound_ok {
+                return (true, compound_rep);
+            }
+        }
+    }
+
+    let (ok, rep) = fast_path_nlu_internal(user_text, app_index, dry_run, false, true);
+    if ok {
+        return (true, rep);
+    }
+
+    (false, String::new())
+}
+
+fn split_compound_clauses(text: &str) -> Option<Vec<String>> {
+    let low = text.to_lowercase();
+    let seps = [" sau đó rồi ", " sau đó ", " rồi ", "; ", ", ", " và "];
+    let matched_sep = seps.iter().find(|&&s| low.contains(s))?;
+
+    let mut clauses = Vec::new();
+    let mut remaining = text.trim();
+    while !remaining.is_empty() {
+        let rem_low = remaining.to_lowercase();
+        if let Some(pos) = rem_low.find(matched_sep) {
+            let head = remaining[..pos].trim();
+            if !head.is_empty() {
+                clauses.push(head.to_string());
+            }
+            remaining = remaining[pos + matched_sep.len()..].trim();
+        } else {
+            clauses.push(remaining.to_string());
+            break;
+        }
+        if clauses.len() >= 3 {
+            if !remaining.is_empty() {
+                return None;
+            }
+            break;
+        }
+    }
+
+    if clauses.len() >= 2 && clauses.len() <= 3 {
+        Some(clauses)
+    } else {
+        None
+    }
+}
+
+fn try_compound_fast_path(
+    user_text: &str,
+    app_index: &AppIndex,
+    dry_run: bool,
+) -> Option<(bool, String)> {
+    let clauses = split_compound_clauses(user_text)?;
+    // Giai đoạn 1: Kiểm chứng tất cả vế đều là hành động Fast-Path thực thụ (không phải fallback hỏi lại)
+    for clause in &clauses {
+        let low = clause.to_lowercase();
+        if low.len() < 4 || BARGE_IN_RE.is_match(low.trim()) {
+            return None;
+        }
+        let (ok, _) = fast_path_nlu_internal(clause, app_index, true, false, false);
+        if !ok {
+            return None;
+        }
+    }
+
+    // Giai đoạn 2: Thực thi tuần tự các vế và ghép câu phản hồi gọn gàng
+    let mut replies = Vec::with_capacity(clauses.len());
+    for clause in &clauses {
+        let (ok, rep) = fast_path_nlu_internal(clause, app_index, dry_run, false, false);
+        if !ok {
+            return None;
+        }
+        let clean = rep.trim().trim_end_matches(['.', '!', '?']).trim();
+        if !clean.is_empty() && !replies.iter().any(|r: &String| r == clean) {
+            replies.push(clean.to_string());
+        }
+    }
+    let joined = if replies.is_empty() {
+        "Đã thực hiện xong.".to_string()
+    } else {
+        format!("{}.", replies.join(". "))
+    };
+    Some((true, joined))
 }
 
 fn fast_path_nlu_internal(
@@ -42,6 +135,7 @@ fn fast_path_nlu_internal(
     app_index: &AppIndex,
     dry_run: bool,
     is_retry: bool,
+    allow_clarify_fallback: bool,
 ) -> (bool, String) {
     if user_text.trim().is_empty() {
         return (false, String::new());
@@ -504,17 +598,44 @@ fn fast_path_nlu_internal(
         }
         return (true, check_java_version());
     }
+    if HARDWARE_INFO_RE.is_match(&t) {
+        if dry_run {
+            return (
+                true,
+                "Cấu hình máy tính: Ubuntu 26.04, CPU Intel Core i5, 12 luồng, RAM đang dùng 4.2 GB trên 16.0 GB, ổ cứng gốc dùng 120.0 GB trên 256.0 GB.".to_string(),
+            );
+        }
+        return (true, get_system_hardware_info());
+    }
+    if UPTIME_INFO_RE.is_match(&t) {
+        if dry_run {
+            return (true, "Máy đã bật được 1 giờ 50 phút.".to_string());
+        }
+        return (true, get_uptime_info());
+    }
+    if DISK_INFO_RE.is_match(&t) {
+        if dry_run {
+            return (
+                true,
+                "Ổ cứng gốc đang dùng 120.0 GB trên tổng số 256.0 GB, còn trống 136.0 GB.".to_string(),
+            );
+        }
+        return (true, get_disk_info());
+    }
     if CPU_INFO_RE.is_match(&t) {
         if dry_run {
             return (true, "CPU Intel Core i5 đang hoạt động ổn định.".to_string());
         }
         return (true, get_cpu_info());
     }
-    if HARDWARE_INFO_RE.is_match(&t) {
+    if RAM_INFO_RE.is_match(&t) {
         if dry_run {
-            return (true, "RAM đang sử dụng 4.2 GB / 16.0 GB.".to_string());
+            return (
+                true,
+                "Bộ nhớ RAM đang sử dụng 4.2 GB trên tổng số 16.0 GB.".to_string(),
+            );
         }
-        return (true, get_system_hardware_info());
+        return (true, get_ram_info());
     }
 
     // 8. Math calculation
@@ -700,23 +821,112 @@ fn fast_path_nlu_internal(
         if let Some(v) = caps.get(1) {
             if let Ok(val) = v.as_str().parse::<f64>() {
                 let unit = caps.get(2).map(|m| m.as_str()).unwrap_or("phút");
-                let label = caps.get(3).map(|m| m.as_str()).unwrap_or("");
+                let raw_label = caps.get(3).map(|m| m.as_str().trim()).unwrap_or("");
+                let clean_label = if matches!(
+                    raw_label,
+                    "" | "nữa" | "đi" | "nhé" | "nha" | "giúp tôi" | "cho tôi" | "giúp mình"
+                ) {
+                    if t.contains("báo thức") {
+                        "Báo thức"
+                    } else {
+                        ""
+                    }
+                } else {
+                    raw_label
+                };
                 let mins = match unit {
                     "tiếng" | "giờ" => val * 60.0,
                     "giây" => val / 60.0,
                     _ => val,
                 };
                 if dry_run {
-                    return (true, format!("Đã đặt hẹn giờ {} {}.", val, unit));
+                    return (true, format!("Đã đặt {} {} {}.", if clean_label == "Báo thức" { "báo thức" } else { "hẹn giờ" }, val, unit));
                 }
-                return (true, TIMER_MANAGER.add_timer(mins, label));
+                return (true, TIMER_MANAGER.add_timer(mins, clean_label));
             }
         }
     }
 
-    // 16. Notes & Facts
-    if t.contains("đọc ghi chú") || t.contains("xem ghi chú") {
-        return (true, MEMORY_MANAGER.read_notes());
+    // 16. Notes & Persistent Memory
+    if [
+        "xóa hết ghi chú",
+        "xóa toàn bộ ghi chú",
+        "xoá hết ghi chú",
+        "xoá toàn bộ ghi chú",
+    ]
+    .iter()
+    .any(|&kw| t.contains(kw))
+    {
+        return (
+            true,
+            if dry_run {
+                "Đã xóa toàn bộ ghi chú của bạn.".to_string()
+            } else {
+                MemoryManager::global().clear_notes()
+            },
+        );
+    }
+    if let Some(rest) = t
+        .strip_prefix("xóa ghi chú ")
+        .or_else(|| t.strip_prefix("xoá ghi chú "))
+        .or_else(|| t.strip_prefix("bỏ ghi chú "))
+    {
+        let target = rest.trim();
+        if !target.is_empty() {
+            return (
+                true,
+                if dry_run {
+                    format!("Đã xóa ghi chú '{}'.", target)
+                } else {
+                    MemoryManager::global().remove_note(target)
+                },
+            );
+        }
+    }
+    if t.contains("đọc ghi chú") || t.contains("xem ghi chú") || t == "ghi chú của tôi" {
+        return (
+            true,
+            if dry_run {
+                "Danh sách các ghi chú của bạn.".to_string()
+            } else {
+                MemoryManager::global().read_notes()
+            },
+        );
+    }
+    if [
+        "bạn nhớ gì về tôi",
+        "xem thông tin đã nhớ",
+        "liệt kê thông tin đã nhớ",
+        "bộ nhớ dài hạn",
+    ]
+    .iter()
+    .any(|&kw| t.contains(kw))
+    {
+        return (
+            true,
+            if dry_run {
+                "Những thông tin dài hạn tôi đang nhớ về bạn.".to_string()
+            } else {
+                MemoryManager::global().list_facts()
+            },
+        );
+    }
+    if let Some(rest) = t
+        .strip_prefix("quên thông tin ")
+        .or_else(|| t.strip_prefix("xóa thông tin "))
+        .or_else(|| t.strip_prefix("hãy quên "))
+    {
+        let target = rest.trim();
+        if !target.is_empty() {
+            return (
+                true,
+                if dry_run {
+                    format!("Đã quên thông tin liên quan đến '{}'.", target)
+                } else {
+                    MemoryManager::global().forget_fact(target)
+                },
+            );
+        }
     }
     if let Some((_, rest)) = t.split_once("ghi chú ") {
         let note = rest.trim();
@@ -724,27 +934,31 @@ fn fast_path_nlu_internal(
             if dry_run {
                 return (true, format!("Đã lưu ghi chú '{}'.", note));
             }
-            return (true, MEMORY_MANAGER.add_note(note));
+            return (true, MemoryManager::global().add_note(note));
         }
     }
-    if let Some((_, rest)) = t
-        .split_once("hãy nhớ ")
-        .or_else(|| t.split_once("ghi nhớ "))
-        .or_else(|| t.split_once("nhớ "))
+    if let Some(rest) = t
+        .strip_prefix("hãy nhớ rằng ")
+        .or_else(|| t.strip_prefix("hãy nhớ "))
+        .or_else(|| t.strip_prefix("ghi nhớ "))
+        .or_else(|| t.strip_prefix("nhớ giúp tôi "))
+        .or_else(|| t.strip_prefix("nhớ rằng "))
+        .or_else(|| t.strip_prefix("nhớ "))
     {
         let fact = rest.trim();
-        if !fact.is_empty() {
+        if !fact.is_empty() && !fact.starts_with("gì") && !fact.starts_with("lại") {
             if dry_run {
                 return (true, format!("Tôi đã ghi nhớ '{}'.", fact));
             }
-            return (true, MEMORY_MANAGER.add_fact(fact));
+            return (true, MemoryManager::global().add_fact(fact));
         }
     }
 
     // 17.5. Fuzzy Homophone Fallback
     if !is_retry {
         if let Some((canon, _)) = fuzzy_match_canonical_action(&t, 0.82) {
-            let (ok, rep) = fast_path_nlu_internal(canon, app_index, dry_run, true);
+            let (ok, rep) =
+                fast_path_nlu_internal(canon, app_index, dry_run, true, allow_clarify_fallback);
             if ok {
                 return (true, rep);
             }
@@ -752,21 +966,31 @@ fn fast_path_nlu_internal(
     }
 
     // 18. Smart Anti-Leak Guard
-    let question_signals = [
-        "là gì", "tại sao", "như thế nào", "sao lại", "thế nào", "bao nhiêu", "ở đâu", "khi nào",
-        "mấy", "giải thích", "hướng dẫn", "phân tích", "so sánh", "nghĩa là", "có phải", "viết",
-        "tạo", "làm sao", "code", "thuật toán", "lập trình", "ai là", "thế nào là",
-    ];
-    let is_knowledge = question_signals.iter().any(|&s| t.contains(s))
-        || [" không", " hả", " nhỉ", " chứ", " thế", " vậy"].iter().any(|&e| t.ends_with(e));
+    if allow_clarify_fallback {
+        let question_signals = [
+            "là gì", "tại sao", "như thế nào", "sao lại", "thế nào", "bao nhiêu", "ở đâu", "khi nào",
+            "mấy", "giải thích", "hướng dẫn", "phân tích", "so sánh", "nghĩa là", "có phải", "viết",
+            "tạo", "làm sao", "code", "thuật toán", "lập trình", "ai là", "thế nào là",
+        ];
+        let is_knowledge = question_signals.iter().any(|&s| t.contains(s))
+            || [" không", " hả", " nhỉ", " chứ", " thế", " vậy"]
+                .iter()
+                .any(|&e| t.ends_with(e));
 
-    if !is_knowledge {
-        let words: Vec<&str> = t.split_whitespace().collect();
-        let action_verbs = ["mở", "bật", "chạy", "vào", "nghe", "tắt", "đóng", "thoát", "kill", "phóng to", "thu nhỏ"];
-        if let Some(&first) = words.first() {
-            // Chỉ chặn khi câu chỉ có 1-2 từ cụt lủn (vd: "mở", "mở cái", "bật"), còn lại để LLM xử lý
-            if action_verbs.contains(&first) && words.len() <= 2 {
-                return (true, "Dạ, tôi chưa nghe rõ tên ứng dụng hoặc câu lệnh bạn yêu cầu. Bạn nói lại giúp tôi nhé?".to_string());
+        if !is_knowledge {
+            let words: Vec<&str> = t.split_whitespace().collect();
+            let action_verbs = [
+                "mở", "bật", "chạy", "vào", "nghe", "tắt", "đóng", "thoát", "kill", "phóng to",
+                "thu nhỏ",
+            ];
+            if let Some(&first) = words.first() {
+                // Chỉ chặn khi câu chỉ có 1-2 từ cụt lủn (vd: "mở", "mở cái", "bật"), còn lại để LLM xử lý
+                if action_verbs.contains(&first) && words.len() <= 2 {
+                    return (
+                        true,
+                        "Dạ, tôi chưa nghe rõ tên ứng dụng hoặc câu lệnh bạn yêu cầu. Bạn nói lại giúp tôi nhé?".to_string(),
+                    );
+                }
             }
         }
     }
@@ -1410,5 +1634,53 @@ mod tests {
         assert!(is_sensitive_voice_command("xóa hồ sơ giọng nói"));
         assert!(!is_sensitive_voice_command("mở youtube"));
         assert!(!is_sensitive_voice_command("kiểm tra pin"));
+
+        // 8. Lệnh ghép nhiều vế trong Fast-Path & Quản lý bộ nhớ
+        let (cmp_ok, cmp_rep) = fast_path_nlu("tắt wifi rồi giảm âm lượng", &app_index, true);
+        assert!(cmp_ok, "Compound fast-path failed: {}", cmp_rep);
+        assert!(cmp_rep.contains("Wi-Fi") && cmp_rep.contains("âm lượng"));
+
+        let (cmp2_ok, cmp2_rep) = fast_path_nlu("bật bluetooth và mở youtube", &app_index, true);
+        assert!(cmp2_ok, "Compound fast-path #2 failed: {}", cmp2_rep);
+        assert!(cmp2_rep.contains("Bluetooth") && cmp2_rep.contains("YouTube"));
+
+        // Câu ghép có vế LLM phức tạp phải giữ nguyên cho LLM, không cắt bừa
+        let (non_cmp, _) = fast_path_nlu("tìm tài liệu CV rồi đọc nội dung", &app_index, true);
+        assert!(!non_cmp);
+
+        for mem_cmd in [
+            "ghi chú mua sách Rust",
+            "xem ghi chú",
+            "xóa ghi chú số 1",
+            "bạn nhớ gì về tôi",
+            "quên thông tin sách",
+            "Cái báo thức trước đó gần tới chưa?",
+            "Đạt báo thức 5 phút.",
+            "đặt báo thức 5p",
+        ] {
+            let (m_ok, _) = fast_path_nlu(mem_cmd, &app_index, true);
+            assert!(m_ok, "Memory/Timer NLU command failed: '{}'", mem_cmd);
+        }
+
+        for (hw_cmd, expected_substr) in [
+            ("Thông tin máy tính của tôi", "Cấu hình máy tính"),
+            ("Thông tin chi tiết mấy của tôi?", "Cấu hình máy tính"),
+            ("thông tin cấu hình máy tính", "Cấu hình máy tính"),
+            ("thông tin máy tin", "Cấu hình máy tính"),
+            ("thông số cpu và ram", "Cấu hình máy tính"),
+            ("kiểm tra ram", "Bộ nhớ RAM"),
+            ("kiểm tra cpu", "CPU"),
+            ("kiểm tra ổ cứng", "Ổ cứng gốc"),
+            ("máy tính chạy bao lâu", "Máy đã bật được"),
+        ] {
+            let (hw_ok, hw_rep) = fast_path_nlu(hw_cmd, &app_index, true);
+            assert!(
+                hw_ok && hw_rep.contains(expected_substr),
+                "Hardware cmd '{}' got handled={}, reply='{}'",
+                hw_cmd,
+                hw_ok,
+                hw_rep
+            );
+        }
     }
 }

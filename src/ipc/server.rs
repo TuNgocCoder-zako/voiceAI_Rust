@@ -1,6 +1,7 @@
 use crate::core::state::StateManager;
 use crate::ipc::client::{IpcCommand, IpcResponse};
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixListener;
@@ -42,6 +43,7 @@ impl IpcServer {
         }
 
         let listener = UnixListener::bind(&self.socket_path)?;
+        let _ = fs::set_permissions(&self.socket_path, fs::Permissions::from_mode(0o600));
         println!("🚀 IPC Server listening on {:?}", self.socket_path);
 
         loop {

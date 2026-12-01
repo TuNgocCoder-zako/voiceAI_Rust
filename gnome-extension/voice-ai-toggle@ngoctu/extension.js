@@ -44,6 +44,10 @@ class VoiceAIToggle extends QuickSettings.QuickMenuToggle {
             this._runCommandAfterEnsureRunning(['--trigger']);
         }, 'audio-input-microphone-symbolic');
 
+        this.menu.addAction('Đăng ký giọng chủ nhân (--enroll)', () => {
+            this._runCommandAfterEnsureRunning(['--enroll']);
+        }, 'avatar-default-symbolic');
+
         this.menu.addAction('Khởi động lại dịch vụ', () => {
             this._runSystemctl('restart');
         }, 'view-refresh-symbolic');

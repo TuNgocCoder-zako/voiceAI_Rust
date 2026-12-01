@@ -142,16 +142,19 @@ pub static JAVA_VERSION_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)
 
 // Hardware Stats
 pub static CPU_INFO_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(?:kiểm tra|xem|cho xem|báo|thông báo)?\s*(?:thông số|tình trạng|mức tải|nhiệt độ|xung nhịp)?\s*(?:của\s+)?(?:cpu|vi xử lý|chip)\b|\b(?:cpu|vi xử lý)\s*(?:của\s+máy|thế nào|chạy thế nào|ra sao|đang thế nào)\b").unwrap());
-pub static HARDWARE_INFO_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(?:kiểm tra|xem|cho xem|báo|thông báo)?\s*(?:thông số|tình trạng|cấu hình|thông tin)?\s*(?:của\s+)?(?:máy|máy tính|hệ thống|thiết bị|laptop|pc|phần cứng)\b|\b(?:kiểm tra|xem)?\s*(?:dung lượng|bộ nhớ)?\s*(?:ram)\b|\b(?:thông số|kiểm tra)\s+(?:cpu\s+(?:và|với)\s+ram|ram\s+(?:và|với)\s+cpu)\b|\b(máy tính chạy bao lâu|thời gian bật máy)\b").unwrap());
+pub static RAM_INFO_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^(?:kiểm tra|xem|cho xem|báo|thông báo)?\s*(?:thông số|tình trạng|dung lượng|bộ nhớ|số)?\s*ram(?:\s+(?:của\s+)?(?:máy|máy tính|tôi|mình))?[\s?.!]*$|\b(?:kiểm tra|xem|báo)\s+(?:dung lượng|bộ nhớ|số)?\s*ram\b|\bram\s*(?:của\s+máy|đang dùng|còn bao nhiêu|thế nào|bao nhiêu)\b").unwrap());
+pub static DISK_INFO_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(?:kiểm tra|xem|cho xem|báo|thông tin|dung lượng)\s+(?:của\s+)?(?:ổ cứng|đĩa cứng|ssd|hdd|disk)\b|\b(?:ổ cứng|đĩa cứng|ssd|hdd|disk)\s*(?:của\s+máy|đang dùng|còn bao nhiêu|trống bao nhiêu|bao nhiêu|thế nào)\b").unwrap());
+pub static UPTIME_INFO_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(?:máy(?:\s+tính)?\s+(?:đã\s+)?(?:chạy|bật|mở)\s+(?:được\s+)?bao\s+lâu|thời\s+gian\s+(?:bật|chạy)\s+máy|uptime(?:\s+của\s+máy)?)\b").unwrap());
+pub static HARDWARE_INFO_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(?:(?:kiểm tra|xem|cho xem|báo|thông báo)\s+)?(?:thông số|tình trạng|cấu hình|thông tin)(?:\s+(?:chi tiết|tổng quan|cấu hình))?\s*(?:của\s+)?(?:máy|máy tính|hệ thống|thiết bị|laptop|pc|phần cứng)\b|\b(?:kiểm tra|xem|cho xem|báo)\s+(?:của\s+)?(?:máy tính|hệ thống|laptop|pc|phần cứng)\b|\b(?:thông số|thông tin|kiểm tra|xem)\s+(?:cpu\s+(?:và|với)\s+ram|ram\s+(?:và|với)\s+cpu)\b").unwrap());
 
 // Weather
 pub static WEATHER_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(thời tiết|nhiệt độ ngoài trời|trời có mưa không|mưa hay nắng)\b").unwrap());
 
 // Timers & Alarms
 pub static TIMER_CANCEL_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(?:hủy|tắt|xóa|dừng)\s+(?:hẹn giờ|báo thức|đếm ngược)\b").unwrap());
-pub static TIMER_CHECK_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(?:kiểm tra|xem|còn bao nhiêu|còn mấy|còn bao lâu)\s+(?:hẹn giờ|báo thức|đếm ngược)\b|^hẹn giờ còn bao lâu$|^kiểm tra hẹn giờ$|^xem hẹn giờ$|^báo thức$").unwrap());
+pub static TIMER_CHECK_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(?:kiểm tra|xem(?:\s+lại)?|còn\s*(?:bao nhiêu|mấy|bao lâu)|(?:gần|sắp)\s*(?:tới|đến|kêu|hết)|tới\s*giờ|đến\s*giờ)\b.*\b(?:hẹn giờ|báo thức|đếm ngược)\b|\b(?:hẹn giờ|báo thức|đếm ngược)\b.*\b(?:còn bao lâu|còn mấy|còn bao nhiêu|gần tới|sắp tới|sắp kêu|gần hết|tới chưa|đến chưa|kêu chưa|khi nào kêu|mấy giờ kêu)\b|^hẹn giờ còn bao lâu$|^kiểm tra hẹn giờ$|^xem hẹn giờ$|^báo thức$").unwrap());
 pub static ALARM_ADD_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(?:đặt\s+)?báo thức\s+(?:lúc\s+)?(\d{1,2})\s*(?:giờ|h)\s*(?:(\d{1,2})\s*(?:phút|p)?)?\s*(sáng|chiều|tối)?(?:\s+(?:để|cho)?\s*(.+))?\b").unwrap());
-pub static TIMER_ADD_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(?:hẹn giờ|đếm ngược|hẹn|báo thức)\s+(\d+(?:\.\d+)?)\s*(phút|giây|tiếng|giờ|p)(?:\s+(?:để|cho)?\s*(.+))?\b").unwrap());
+pub static TIMER_ADD_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(?:(?:đặt|cài|hẹn)\s+)?(?:hẹn giờ|đếm ngược|hẹn|báo thức)\s+(\d+(?:\.\d+)?)\s*(phút|giây|tiếng|giờ|p)(?:\s+(?:nữa|để|cho)?\s*(.+))?\b").unwrap());
 pub static TIMER_SHORT_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^(?:đặt\s+)?(\d+(?:\.\d+)?)\s*(phút|giây|tiếng|giờ|p)$").unwrap());
 
 // Web & YouTube & Google

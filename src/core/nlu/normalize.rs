@@ -79,6 +79,8 @@ static UNACCENTED_INTENT_MAP: LazyLock<Vec<ReplacementRule>> = LazyLock::new(|| 
         (r"(?i)\bche\s+do\s+ngu\b", "chế độ ngủ"),
         (r"(?i)\bkhoa\s+man\s+hinh\b", "khóa màn hình"),
         (r"(?i)\bkhoa\s+may\b", "khóa máy"),
+        (r"(?i)\b(?:đạt|dat)\s+(báo\s+thức|bao\s+thuc|hẹn\s+giờ|hen\s+gio)\b", "đặt $1"),
+        (r"(?i)\btênh\s+âm\s+lượng\b", "tăng âm lượng"),
         // Hồ sơ giọng chủ nhân
         (r"(?i)\bdang\s+ky\s+lai\s+giong(?:\s+noi)?\b", "đăng ký lại giọng nói"),
         (r"(?i)\bdang\s+ky\s+giong\s+chu\s+nhan\b", "đăng ký giọng chủ nhân"),
@@ -105,6 +107,10 @@ static UNACCENTED_INTENT_MAP: LazyLock<Vec<ReplacementRule>> = LazyLock::new(|| 
         (r"(?i)\bdoc\s+clipboard\b", "đọc clipboard"),
         (r"(?i)\bbo\s+nho\s+tam\b", "bộ nhớ tạm"),
         (r"(?i)\bkiem\s+tra\s+git\b", "kiểm tra git"),
+        (r"(?i)\bthong\s+tin(?:\s+chi\s+tiet)?\s+may(?:\s+tinh)?\b", "thông tin máy tính"),
+        (r"(?i)\bcau\s+hinh\s+may(?:\s+tinh)?\b", "cấu hình máy tính"),
+        (r"(?i)\bkiem\s+tra\s+ram\b", "kiểm tra ram"),
+        (r"(?i)\bkiem\s+tra\s+o\s+cung\b", "kiểm tra ổ cứng"),
         // Âm lượng & Độ sáng
         (r"(?i)\btang\s+am\s+luong\b", "tăng âm lượng"),
         (r"(?i)\bgiam\s+am\s+luong\b", "giảm âm lượng"),
@@ -217,6 +223,11 @@ static PHONETIC_CLEANUP_RULES: LazyLock<Vec<ReplacementRule>> = LazyLock::new(||
         (r"(?i)\b(?:tin|bin|bên)\s*còn\s*bao\s*nhiêu\b", "pin còn bao nhiêu"),
         (r"(?i)\b(?:bây\s*giờ\s*rồi|mấy\s*rửa\s*rồi|mấy\s*dở\s*rồi|mấy\s*sợ\s*(?:rồi|sôi)|mấy\s*giờ\s*sôi)\b", "mấy giờ rồi"),
         (r"(?i)\bhôm\s+nay,?\s+ngày\s+mỹ\b", "hôm nay ngày mấy"),
+        // Whisper hay nghe nhầm "máy tính" -> "máy tin" / "mấy tính" hoặc "máy" -> "mấy" sau "thông tin/cấu hình"
+        (r"(?i)\b(?:máy|mấy)\s+tin\b", "máy tính"),
+        (r"(?i)\bmấy\s+tính\b", "máy tính"),
+        (r"(?i)\b((?:thông\s+tin|cấu\s+hình|thông\s+số|tình\s+trạng)(?:\s+chi\s+tiết)?)\s+(?:của\s+)?mấy(\s+của\s+tôi|\s+của\s+mình|\s+này)\b", "$1 máy$2"),
+        (r"(?i)\b((?:thông\s+tin|cấu\s+hình|thông\s+số|tình\s+trạng)(?:\s+chi\s+tiết)?)\s+(?:của\s+)?mấy[\s?.!,]*$", "$1 máy"),
         (r"(?i)\b(?:chúc\s*màn\s*hình)\b", "chụp màn hình"),
         (r"(?i)\b(?:quý\s*vị\s*hẹn\s*giờ)\b", "hủy hẹn giờ"),
         (r"(?i)\b(?:uốc\s*(?:xây|bay|sờ\s*bây)|quốc\s*(?:xây|bay|sờ\s*bây))\b", "workspace"),
@@ -334,5 +345,12 @@ mod tests {
         );
         assert_eq!(clean_user_input("Tách nguồn"), "tắt nguồn");
         assert_eq!(clean_user_input("Đóng mấy."), "tắt máy");
+        assert_eq!(
+            clean_user_input("Thông tin chi tiết mấy của tôi?"),
+            "Thông tin chi tiết máy của tôi?"
+        );
+        assert_eq!(clean_user_input("thông tin máy tin"), "thông tin máy tính");
+        assert_eq!(clean_user_input("hôm nay ngày mấy"), "hôm nay ngày mấy");
+        assert_eq!(clean_user_input("bây giờ là mấy giờ"), "bây giờ là mấy giờ");
     }
 }

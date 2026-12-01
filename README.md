@@ -1,6 +1,6 @@
-# Voice AI - Native Rust Engine 🦀⚡ (v3.0)
+# Voice AI - Native Rust Engine 🦀⚡ (v3.5)
 
-Hệ thống Trợ lý ảo AI cục bộ siêu tốc độ (Local Voice AI Assistant) viết bằng **Pure Rust**, phản hồi sub-microsecond với kiến trúc Fast-Path NLU, mô hình ngôn ngữ lớn Ollama tự động điều hướng, mô hình nhận diện giọng nói cục bộ Whisper.cpp nạp sẵn trong RAM (`whisper-rs`), giọng đọc nơ-ron Piper TTS streaming và giao diện đảo động Dynamic Island QML (Quickshell).
+Hệ thống Trợ lý ảo AI cục bộ siêu tốc độ (Local Voice AI Assistant) viết bằng **Pure Rust**, hỗ trợ xác minh giọng chủ nhân CAM++ fail-closed, **Voice Barge-in**, bộ nhớ dài hạn cá nhân (`memory.json`), tự giải phóng VRAM Whisper khi rảnh, NLU ghép đa lệnh (< 100µs), LLM Ollama tự động điều hướng, Whisper.cpp nạp sẵn trong RAM (`whisper-rs`), Piper TTS streaming và Dynamic Island QML (Quickshell).
 
 ---
 

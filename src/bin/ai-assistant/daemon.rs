@@ -1,7 +1,7 @@
 use super::context::AppContext;
 use std::collections::VecDeque;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Instant, SystemTime};
 use voice_ai::audio::{
     cosine_similarity, detect_wake_word, evaluate_sample_quality,
     extract_active_speech_from_frames, l2_normalize, take_voice_enrollment_request,
@@ -16,7 +16,7 @@ use voice_ai::speech::{play_chime, ChimeType};
 use voice_ai::tools::system::is_media_playing;
 
 pub async fn run_daemon(ctx: AppContext) -> Result<(), Box<dyn std::error::Error>> {
-    println!("🌟 Khởi chạy Voice AI Assistant Daemon (Rust Core v3.0.0)...");
+    println!("🌟 Khởi chạy Voice AI Assistant Daemon (Rust Core v3.5.0)...");
     crate::platform::ensure_mic_levels();
     if let Err(e) = ctx.whisper.preload() {
         eprintln!("⚠️ Chưa nạp sẵn được Whisper RAM: {}", e);
@@ -91,6 +91,7 @@ pub async fn run_daemon(ctx: AppContext) -> Result<(), Box<dyn std::error::Error
                 ctx.state_manager.reset_interrupt();
 
                 let act_ctx = ctx.clone();
+                let start_gen = act_ctx.state_manager.current_generation();
                 tokio::spawn(async move {
                     let _audio_focus = focus_guard;
                     act_ctx
@@ -106,7 +107,10 @@ pub async fn run_daemon(ctx: AppContext) -> Result<(), Box<dyn std::error::Error
                         })
                         .await;
                     }
-                    if !act_ctx.state_manager.has_manual_trigger() {
+                    if act_ctx.state_manager.current_generation() == start_gen
+                        && !act_ctx.state_manager.has_manual_trigger()
+                        && !act_ctx.state_manager.has_enroll_trigger()
+                    {
                         act_ctx.state_manager.set_state(AssistantState::Idle, None).await;
                     }
                 });
@@ -165,6 +169,7 @@ pub async fn run_daemon(ctx: AppContext) -> Result<(), Box<dyn std::error::Error
                 ctx.state_manager.reset_interrupt();
 
                 let act_ctx = ctx.clone();
+                let start_gen = act_ctx.state_manager.current_generation();
                 tokio::spawn(async move {
                     let _ = voice_ai::tools::files::advance_user_turn();
                     println!("👤 Bạn (Text/IPC): \"{}\"", text);
@@ -201,7 +206,10 @@ pub async fn run_daemon(ctx: AppContext) -> Result<(), Box<dyn std::error::Error
                             })
                             .await;
                         }
-                        if !act_ctx.state_manager.has_manual_trigger() {
+                        if act_ctx.state_manager.current_generation() == start_gen
+                            && !act_ctx.state_manager.has_manual_trigger()
+                            && !act_ctx.state_manager.has_enroll_trigger()
+                        {
                             act_ctx.state_manager.set_state(AssistantState::Idle, None).await;
                         }
                     } else {
@@ -253,6 +261,14 @@ pub async fn run_wake_word_loop(
     let mut last_vad_log = Instant::now() - std::time::Duration::from_secs(5);
     let mut high_clipping_frames: u32 = 0;
     let mut last_mic_autofix = Instant::now() - std::time::Duration::from_secs(30);
+    let mut last_vram_check = Instant::now();
+    let mut last_mono_tick = Instant::now();
+    let mut last_wall_tick = SystemTime::now();
+    let mut tts_was_speaking = false;
+    let idle_unload_secs = std::env::var("AI_ASSISTANT_WHISPER_IDLE_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(600);
     let mut wake_ring: VecDeque<([f32; SileroVad::CHUNK_SAMPLES], f32)> =
         VecDeque::with_capacity(64);
 
@@ -292,6 +308,46 @@ pub async fn run_wake_word_loop(
     }
 
     loop {
+        // Phát hiện máy vừa tỉnh dậy từ Suspend/Sleep qua bước nhảy đồng hồ thực
+        let now_mono = Instant::now();
+        let now_wall = SystemTime::now();
+        let mono_dt = now_mono.duration_since(last_mono_tick).as_secs_f32();
+        let wall_dt = now_wall
+            .duration_since(last_wall_tick)
+            .map(|d| d.as_secs_f32())
+            .unwrap_or(mono_dt);
+        last_mono_tick = now_mono;
+        last_wall_tick = now_wall;
+        if wall_dt - mono_dt > 5.0 {
+            println!(
+                "🌅 [Power]: Phát hiện máy vừa thức dậy sau chế độ ngủ (+{:.1}s) -> Khởi tạo lại micro & PipeWire.",
+                wall_dt - mono_dt
+            );
+            ctx.recorder.reinit_stream();
+            std::thread::spawn(crate::platform::ensure_mic_levels);
+            wake_ring.clear();
+            if let Some(eng) = wake_engine.as_mut() {
+                eng.reset();
+            }
+            if let Some(v) = silero_vad.as_mut() {
+                v.reset();
+            }
+            ctx.recorder.flush();
+        }
+
+        // Giải phóng VRAM Whisper nếu daemon rảnh lâu (tự nạp nóng lại ở lượt gọi kế tiếp)
+        if last_vram_check.elapsed() >= std::time::Duration::from_secs(30) {
+            last_vram_check = Instant::now();
+            if ctx.state_manager.get_state_sync() == AssistantState::Idle
+                && ctx.whisper.unload_if_idle(idle_unload_secs)
+            {
+                println!(
+                    "💤 [Whisper VRAM]: Đã tạm giải phóng VRAM sau {}s không sử dụng (sẽ tự nạp lại khi gọi).",
+                    idle_unload_secs
+                );
+            }
+        }
+
         // 0. Ưu tiên xử lý quy trình đăng ký giọng chủ nhân (5 lần gọi Alexa)
         if ctx.state_manager.has_enroll_trigger() || take_voice_enrollment_request() {
             for _ in 0..20 {
@@ -338,11 +394,13 @@ pub async fn run_wake_word_loop(
                 run_enrollment_session(&ctx, wake_engine.as_mut(), silero_vad.as_mut()).await;
                 last_passive_enroll_attempt = Some(Instant::now());
             } else {
-                crate::pipeline::capture_and_handle_followup(
+                crate::pipeline::capture_and_handle_followup_with_bargein(
                     &ctx,
                     "Manual Trigger",
                     silero_vad.as_mut(),
+                    wake_engine.as_mut(),
                     false,
+                    None,
                 )
                 .await;
             }
@@ -376,16 +434,53 @@ pub async fn run_wake_word_loop(
             continue;
         }
 
-        // 3. Tạm nghỉ khi hệ thống đang bận xử lý / phát TTS
-        if ctx.tts.is_speaking() || ctx.state_manager.get_state_sync() != AssistantState::Idle {
-            tokio::time::sleep(tokio::time::Duration::from_millis(120)).await;
-            wake_ring.clear();
-            if let Some(eng) = wake_engine.as_mut() {
-                eng.reset();
+        // 3. Khi đang nói (TTS) hoặc Thinking: theo dõi Voice Barge-in; các trạng thái khác: tạm nghỉ nhẹ
+        let st_now = ctx.state_manager.get_state_sync();
+        if ctx.tts.is_speaking() || st_now != AssistantState::Idle {
+            if ctx.tts.is_speaking() || st_now == AssistantState::Thinking {
+                if let Some((barge_label, barge_s1)) = crate::pipeline::poll_barge_in_step(
+                    &ctx,
+                    &mut wake_ring,
+                    silero_vad.as_mut(),
+                    wake_engine.as_mut(),
+                    &mut tts_was_speaking,
+                ) {
+                    ctx.state_manager.trigger_listen();
+                    crate::pipeline::wait_barge_in_cleanup(
+                        &ctx,
+                        silero_vad.as_mut(),
+                        wake_engine.as_mut(),
+                    )
+                    .await;
+                    crate::pipeline::capture_and_handle_followup_with_bargein(
+                        &ctx,
+                        &barge_label,
+                        silero_vad.as_mut(),
+                        wake_engine.as_mut(),
+                        true,
+                        Some(barge_s1),
+                    )
+                    .await;
+                    wake_ring.clear();
+                    if let Some(eng) = wake_engine.as_mut() {
+                        eng.reset();
+                    }
+                    ctx.recorder.flush();
+                    continue;
+                }
+                tokio::time::sleep(tokio::time::Duration::from_millis(14)).await;
+            } else {
+                tts_was_speaking = false;
+                tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+                wake_ring.clear();
+                if let Some(eng) = wake_engine.as_mut() {
+                    eng.reset();
+                }
+                ctx.recorder.flush();
             }
-            ctx.recorder.flush();
             continue;
         }
+        tts_was_speaking = false;
 
         // 4A. NHÁNH CHÍNH: UnifiedWakeWordEngine (Porcupine 32ms hoặc openWakeWord ONNX)
         if let Some(engine) = wake_engine.as_mut() {
@@ -534,12 +629,17 @@ pub async fn run_wake_word_loop(
                                     continue;
                                 }
 
+                                let hit_label =
+                                    format!("{}: {}", hit.backend, hit.wake_word.name());
+                                let err_backend = engine.backend_name();
+                                let _ = err_backend;
                                 wake_ring.clear();
-                                crate::pipeline::capture_and_handle_followup_with_stage1(
+                                crate::pipeline::capture_and_handle_followup_with_bargein(
                                     &ctx,
-                                    &format!("{}: {}", hit.backend, hit.wake_word.name()),
+                                    &hit_label,
                                     silero_vad.as_mut(),
-                                    true, // Cho phép nói liền 1 hơi!
+                                    wake_engine.as_mut(),
+                                    true, // Cho phép nói liền 1 hơi & ngắt lời Barge-In!
                                     owner_stage1_score,
                                 )
                                 .await;
@@ -551,7 +651,9 @@ pub async fn run_wake_word_loop(
                                     ctx.state_manager.set_state(AssistantState::Idle, None).await;
                                 }
 
-                                engine.reset();
+                                if let Some(eng) = wake_engine.as_mut() {
+                                    eng.reset();
+                                }
                                 if let Some(v) = silero_vad.as_mut() {
                                     v.reset();
                                 }

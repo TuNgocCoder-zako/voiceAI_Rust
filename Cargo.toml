@@ -1,6 +1,6 @@
 [package]
 name = "voice-ai"
-version = "3.0.0"
+version = "3.5.0"
 edition = "2021"
 authors = ["TuNgocCoder <tudm.dev@gmail.com>"]
 description = "High-Performance Voice AI Assistant Daemon & Fast-Path NLU in Rust"
@@ -11,9 +11,10 @@ name = "voice_ai"
 path = "src/lib.rs"
 
 [features]
-default = ["porcupine"]
+default = ["porcupine", "whisper-vulkan"]
 gtk-overlay = ["dep:gtk4"]
 porcupine = ["dep:pv_porcupine"]
+whisper-vulkan = ["whisper-rs/vulkan"]
 
 [[bin]]
 name = "ai-assistant"
@@ -47,7 +48,7 @@ cpal = "0.15"
 ringbuf = "0.4"
 libc = "0.2"
 ort = "=2.0.0-rc.15"
-whisper-rs = { version = "=0.16.0", features = ["vulkan"] }
+whisper-rs = { version = "=0.16.0" }
 pv_porcupine = { version = "=3.0.3", optional = true }
 
 [dev-dependencies]

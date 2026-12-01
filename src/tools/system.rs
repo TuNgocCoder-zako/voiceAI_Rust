@@ -86,30 +86,42 @@ pub fn get_clipboard_content() -> String {
     "Không thể đọc bộ nhớ tạm. Bạn hãy cài thêm wl-clipboard hoặc xclip trên Ubuntu nhé.".to_string()
 }
 
-pub fn get_cpu_info() -> String {
-    let loadavg = fs::read_to_string("/proc/loadavg")
-        .map(|s| s.split_whitespace().take(3).collect::<Vec<_>>().join(", "))
-        .unwrap_or_else(|_| "0.5, 0.4, 0.3".to_string());
-
-    let model = fs::read_to_string("/proc/cpuinfo")
-        .map(|s| {
-            for line in s.lines() {
-                if line.starts_with("model name") {
-                    if let Some(pos) = line.find(':') {
-                        return line[pos + 1..].trim().to_string();
-                    }
-                }
-            }
-            "CPU Đa nhân".to_string()
-        })
-        .unwrap_or_else(|_| "CPU Đa nhân".to_string());
-
-    format!("CPU {} đang hoạt động ổn định, mức tải trung bình là: {}.", model, loadavg)
+fn clean_hardware_label(raw: &str) -> String {
+    raw.replace("(R)", "")
+        .replace("(r)", "")
+        .replace("(TM)", "")
+        .replace("(tm)", "")
+        .replace("(C)", "")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
-pub fn get_system_hardware_info() -> String {
-    let mut mem_total_kb = 16000000u64;
-    let mut mem_avail_kb = 8000000u64;
+fn read_cpu_model_and_threads() -> (String, usize) {
+    let mut model = String::new();
+    let mut threads = 0usize;
+
+    if let Ok(cpuinfo) = fs::read_to_string("/proc/cpuinfo") {
+        for line in cpuinfo.lines() {
+            if line.starts_with("processor") {
+                threads += 1;
+            } else if model.is_empty() && line.starts_with("model name") {
+                if let Some(pos) = line.find(':') {
+                    model = clean_hardware_label(line[pos + 1..].trim());
+                }
+            }
+        }
+    }
+
+    if model.is_empty() {
+        model = "CPU Đa nhân".to_string();
+    }
+    (model, threads.max(1))
+}
+
+fn read_ram_usage_gb() -> (f64, f64) {
+    let mut mem_total_kb = 16_000_000u64;
+    let mut mem_avail_kb = 8_000_000u64;
 
     if let Ok(meminfo) = fs::read_to_string("/proc/meminfo") {
         for line in meminfo.lines() {
@@ -129,11 +141,230 @@ pub fn get_system_hardware_info() -> String {
 
     let mem_used_gb = (mem_total_kb.saturating_sub(mem_avail_kb)) as f64 / 1024.0 / 1024.0;
     let mem_total_gb = mem_total_kb as f64 / 1024.0 / 1024.0;
+    (mem_used_gb, mem_total_gb)
+}
 
+fn read_os_pretty_name() -> String {
+    if let Ok(os_release) = fs::read_to_string("/etc/os-release") {
+        for key in ["PRETTY_NAME=", "NAME="] {
+            for line in os_release.lines() {
+                if let Some(val) = line.strip_prefix(key) {
+                    let clean = val.trim().trim_matches('"').trim();
+                    if !clean.is_empty() {
+                        return clean.to_string();
+                    }
+                }
+            }
+        }
+    }
+    "Linux".to_string()
+}
+
+fn parse_uptime_seconds(raw: &str) -> Option<(u64, u64, u64)> {
+    let secs_f: f64 = raw.split_whitespace().next()?.parse().ok()?;
+    let total_secs = secs_f.max(0.0).floor() as u64;
+    let days = total_secs / 86_400;
+    let hours = (total_secs % 86_400) / 3_600;
+    let mins = (total_secs % 3_600) / 60;
+    Some((days, hours, mins))
+}
+
+fn format_uptime_vietnamese(days: u64, hours: u64, mins: u64) -> String {
+    let mut parts = Vec::new();
+    if days > 0 {
+        parts.push(format!("{} ngày", days));
+    }
+    if hours > 0 {
+        parts.push(format!("{} giờ", hours));
+    }
+    if mins > 0 {
+        parts.push(format!("{} phút", mins));
+    }
+    if parts.is_empty() {
+        "dưới 1 phút".to_string()
+    } else {
+        parts.join(" ")
+    }
+}
+
+fn read_root_disk_gb() -> Option<(f64, f64, f64, String)> {
+    let out = Command::new("df").args(["-P", "-k", "/"]).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let data_line = text.lines().nth(1)?;
+    let cols: Vec<&str> = data_line.split_whitespace().collect();
+    if cols.len() < 6 {
+        return None;
+    }
+    let total_kb: u64 = cols[cols.len() - 5].parse().ok()?;
+    let used_kb: u64 = cols[cols.len() - 4].parse().ok()?;
+    let avail_kb: u64 = cols[cols.len() - 3].parse().ok()?;
+    let cap_pct = cols[cols.len() - 2].trim().to_string();
+    let to_gb = |kb: u64| kb as f64 / 1024.0 / 1024.0;
+    Some((to_gb(used_kb), to_gb(avail_kb), to_gb(total_kb), cap_pct))
+}
+
+fn parse_gpu_lines(lspci_stdout: &str) -> Option<String> {
+    let mut gpus: Vec<String> = Vec::new();
+    for line in lspci_stdout.lines() {
+        let low = line.to_lowercase();
+        if !low.contains("vga compatible controller") && !low.contains("3d controller") {
+            continue;
+        }
+        let Some((_, desc_raw)) = line.split_once(": ") else {
+            continue;
+        };
+        let desc = desc_raw
+            .split(" (rev ")
+            .next()
+            .unwrap_or(desc_raw)
+            .trim();
+        let vendor = if desc.to_lowercase().contains("nvidia") {
+            Some("NVIDIA")
+        } else if desc.to_lowercase().contains("intel") {
+            Some("Intel")
+        } else if desc.to_lowercase().contains("amd") || desc.to_lowercase().contains("radeon") {
+            Some("AMD")
+        } else {
+            None
+        };
+
+        let label = if let (Some(l), Some(r)) = (desc.find('['), desc.rfind(']')) {
+            if r > l + 1 {
+                let bracketed = clean_hardware_label(&desc[l + 1..r]);
+                match vendor {
+                    Some(v) if !bracketed.to_lowercase().contains(&v.to_lowercase()) => {
+                        format!("{} {}", v, bracketed)
+                    }
+                    _ => bracketed,
+                }
+            } else {
+                clean_hardware_label(desc)
+            }
+        } else {
+            clean_hardware_label(
+                &desc
+                    .replace("Corporation ", "")
+                    .replace("Co., Ltd. ", ""),
+            )
+        };
+
+        if !label.is_empty() && !gpus.iter().any(|g| g.eq_ignore_ascii_case(&label)) {
+            gpus.push(label);
+        }
+    }
+
+    if gpus.is_empty() {
+        None
+    } else {
+        Some(gpus.join(" và "))
+    }
+}
+
+fn read_gpu_summary() -> Option<String> {
+    if let Ok(out) = Command::new("lspci").output() {
+        if out.status.success() {
+            if let Some(parsed) = parse_gpu_lines(&String::from_utf8_lossy(&out.stdout)) {
+                return Some(parsed);
+            }
+        }
+    }
+    if let Ok(out) = Command::new("nvidia-smi")
+        .args(["--query-gpu=name", "--format=csv,noheader"])
+        .output()
+    {
+        if out.status.success() {
+            let names: Vec<String> = String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .map(|l| clean_hardware_label(l.trim()))
+                .filter(|l| !l.is_empty())
+                .collect();
+            if !names.is_empty() {
+                return Some(names.join(" và "));
+            }
+        }
+    }
+    None
+}
+
+pub fn get_cpu_info() -> String {
+    let loadavg = fs::read_to_string("/proc/loadavg")
+        .map(|s| s.split_whitespace().take(3).collect::<Vec<_>>().join(", "))
+        .unwrap_or_else(|_| "0.5, 0.4, 0.3".to_string());
+
+    let (model, threads) = read_cpu_model_and_threads();
+    format!(
+        "CPU {} ({} luồng) đang hoạt động ổn định, mức tải trung bình là: {}.",
+        model, threads, loadavg
+    )
+}
+
+pub fn get_ram_info() -> String {
+    let (mem_used_gb, mem_total_gb) = read_ram_usage_gb();
     format!(
         "Bộ nhớ RAM đang sử dụng {:.1} GB trên tổng số {:.1} GB.",
         mem_used_gb, mem_total_gb
     )
+}
+
+pub fn get_disk_info() -> String {
+    match read_root_disk_gb() {
+        Some((used_gb, avail_gb, total_gb, cap_pct)) => format!(
+            "Ổ cứng gốc đang dùng {:.1} GB trên tổng số {:.1} GB ({} đã dùng), còn trống {:.1} GB.",
+            used_gb, total_gb, cap_pct, avail_gb
+        ),
+        None => "Hiện không đọc được thông tin dung lượng ổ cứng.".to_string(),
+    }
+}
+
+pub fn get_uptime_info() -> String {
+    if let Ok(raw) = fs::read_to_string("/proc/uptime") {
+        if let Some((d, h, m)) = parse_uptime_seconds(&raw) {
+            return format!("Máy đã bật được {}.", format_uptime_vietnamese(d, h, m));
+        }
+    }
+    "Hiện không đọc được thời gian bật máy.".to_string()
+}
+
+pub fn get_system_hardware_info() -> String {
+    let os_name = read_os_pretty_name();
+    let (cpu_raw, threads) = read_cpu_model_and_threads();
+    let cpu_short = cpu_raw
+        .split(" @ ")
+        .next()
+        .unwrap_or(&cpu_raw)
+        .trim()
+        .to_string();
+    let (mem_used_gb, mem_total_gb) = read_ram_usage_gb();
+
+    let mut summary = format!(
+        "Cấu hình máy tính: Hệ điều hành {}. CPU {}, {} luồng. RAM đang dùng {:.1} GB trên {:.1} GB.",
+        os_name, cpu_short, threads, mem_used_gb, mem_total_gb
+    );
+
+    if let Some((used_gb, avail_gb, total_gb, _)) = read_root_disk_gb() {
+        summary.push_str(&format!(
+            " Ổ cứng gốc dùng {:.1} GB trên {:.1} GB, còn trống {:.1} GB.",
+            used_gb, total_gb, avail_gb
+        ));
+    }
+
+    if let Some(gpu) = read_gpu_summary() {
+        summary.push_str(&format!(" Đồ họa {}.", gpu));
+    }
+
+    if let Ok(raw) = fs::read_to_string("/proc/uptime") {
+        if let Some((d, h, m)) = parse_uptime_seconds(&raw) {
+            summary.push_str(&format!(
+                " Đã bật máy được {}.",
+                format_uptime_vietnamese(d, h, m)
+            ));
+        }
+    }
+
+    summary
 }
 
 pub fn get_network_speed_info() -> String {
@@ -968,5 +1199,24 @@ mod tests {
         request_lock_and_sleep();
         assert!(take_pending_sleep(false));
         assert!(!has_pending_sleep());
+    }
+
+    #[test]
+    fn test_hardware_parsers_and_formatting() {
+        let lspci_sample = "\
+0000:00:02.0 VGA compatible controller: Intel Corporation TigerLake-H GT1 [UHD Graphics] (rev 01)\n\
+0000:01:00.0 VGA compatible controller: NVIDIA Corporation GA107M [GeForce RTX 3050 Mobile] (rev a1)\n\
+0000:00:14.0 USB controller: Intel Corporation Tiger Lake-H USB 3.2 Gen 2x1 xHCI Host Controller (rev 11)\n";
+        let gpus = parse_gpu_lines(lspci_sample).expect("should parse VGA lines");
+        assert_eq!(gpus, "Intel UHD Graphics và NVIDIA GeForce RTX 3050 Mobile");
+
+        assert_eq!(parse_uptime_seconds("6610.12 62482.29\n"), Some((0, 1, 50)));
+        assert_eq!(format_uptime_vietnamese(0, 1, 50), "1 giờ 50 phút");
+        assert_eq!(format_uptime_vietnamese(2, 0, 5), "2 ngày 5 phút");
+        assert_eq!(format_uptime_vietnamese(0, 0, 0), "dưới 1 phút");
+
+        let hw = get_system_hardware_info();
+        assert!(hw.contains("Hệ điều hành") && hw.contains("CPU") && hw.contains("RAM"));
+        assert!(get_ram_info().contains("Bộ nhớ RAM"));
     }
 }
