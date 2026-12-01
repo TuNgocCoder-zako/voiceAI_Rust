@@ -5,11 +5,15 @@ mod pipeline;
 mod platform;
 
 use clap::Parser;
-use context::{AppContext, Args};
+use context::{AppContext, Args, CliCommand};
 use std::io::{self, BufRead, Write};
 use std::sync::Arc;
 use std::time::Instant;
-use voice_ai::audio::WhisperEngine;
+use voice_ai::audio::{
+    extract_voiced_speech_i16, load_wav_16k_f32, owner_profile_status_summary,
+    reset_saved_owner_profile, OwnerVoiceManager, SileroVad, UnifiedWakeWordEngine,
+    VerifyOutcome, WhisperEngine,
+};
 use voice_ai::config::Config;
 use voice_ai::core::nlu::fast_path_nlu;
 use voice_ai::core::nlu::router::TIMER_MANAGER;
@@ -18,7 +22,14 @@ use voice_ai::speech::{play_chime, ChimeType, PiperTts};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let args = Args::parse();
+    let mut args = Args::parse();
+    match args.command.take() {
+        Some(CliCommand::Enroll) => args.enroll = true,
+        Some(CliCommand::VoiceStatus) => args.voice_status = true,
+        Some(CliCommand::ResetVoice) => args.reset_voice_profile = true,
+        Some(CliCommand::Status) => args.status = true,
+        None => {}
+    }
     let config = Config::default();
 
     // 1. Nhóm lệnh điều khiển IPC nhanh (không cần nạp AppIndex / Whisper)
@@ -66,6 +77,80 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         platform::focus_overlay_window();
         return Ok(());
     }
+    if args.voice_status {
+        if config.socket_path.exists() {
+            if let Ok(resp) = send_ipc_command(&config.socket_path, "voice_status", None).await {
+                if let Some(msg) = resp.message {
+                    println!("🔐 {}", msg);
+                    return Ok(());
+                }
+            }
+        }
+        println!("🔐 {}", owner_profile_status_summary());
+        return Ok(());
+    }
+    if args.reset_voice_profile {
+        if config.socket_path.exists() {
+            if let Ok(resp) = send_ipc_command(&config.socket_path, "voice_reset", None).await {
+                println!(
+                    "🔓 {}",
+                    resp.message.unwrap_or_else(|| "Đã đặt lại hồ sơ giọng nói.".to_string())
+                );
+                return Ok(());
+            }
+        }
+        match reset_saved_owner_profile() {
+            Ok(true) => println!("🔓 Đã xóa hồ sơ giọng nói chủ nhân."),
+            Ok(false) => println!("🔓 Hiện chưa có hồ sơ giọng nói chủ nhân nào được lưu."),
+            Err(e) => eprintln!("❌ Lỗi xóa hồ sơ giọng: {}", e),
+        }
+        return Ok(());
+    }
+    if let Some(wav_path) = args.verify_wav {
+        let samples = load_wav_16k_f32(&wav_path)?;
+        let mut mgr = OwnerVoiceManager::load_default();
+        match mgr.verify_samples_f32(&samples, false, false) {
+            VerifyOutcome::NotEnrolled => {
+                println!("🔓 Chưa có hồ sơ giọng chủ nhân để đối chiếu.");
+            }
+            VerifyOutcome::Accepted {
+                score, threshold, ..
+            } => {
+                println!(
+                    "✅ KHỚP CHỦ NHÂN: score = {:.3} (ngưỡng >= {:.3})",
+                    score, threshold
+                );
+            }
+            VerifyOutcome::Rejected { score, threshold } => {
+                println!(
+                    "🚫 KHÔNG PHẢI CHỦ NHÂN: score = {:.3} (ngưỡng >= {:.3})",
+                    score, threshold
+                );
+            }
+            VerifyOutcome::AudioError(err) => {
+                eprintln!("❌ Lỗi kiểm tra WAV: {}", err);
+            }
+        }
+        return Ok(());
+    }
+    if args.enroll {
+        if config.socket_path.exists()
+            && send_ipc_command(&config.socket_path, "enroll", None)
+                .await
+                .is_ok()
+        {
+            println!(
+                "🎙️ Đã kích hoạt chế độ đăng ký giọng chủ nhân trên dịch vụ đang chạy. Hãy gọi 'Alexa' 5 lần theo hướng dẫn trên Overlay!"
+            );
+            return Ok(());
+        }
+        let ctx = AppContext::new(config, args.model);
+        platform::ensure_overlay_running();
+        let mut silero = SileroVad::load_default();
+        let mut wake_eng = UnifiedWakeWordEngine::load_default();
+        daemon::run_enrollment_session(&ctx, wake_eng.as_mut(), silero.as_mut()).await;
+        return Ok(());
+    }
 
     // 2. Nhóm công cụ chẩn đoán & đo hiệu năng
     if args.benchmark {
@@ -111,6 +196,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
 
         let ctx = AppContext::new(config, args.model);
+        if !ctx.owner_voice.lock().unwrap().is_enrolled_active() {
+            println!("🔒 Chưa xác minh giọng chủ nhân. Chạy './setup.sh' hoặc 'ai-voice' (gọi 'Alexa' 5 lần) trước khi sử dụng.");
+            return Ok(());
+        }
         let (handled, reply) = if args.deep {
             (false, String::new())
         } else {
@@ -144,8 +233,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // 6. Chế độ Always-on VAD (--listen)
     if args.listen {
+        let mut silero = SileroVad::load_default();
+        if !ctx.owner_voice.lock().unwrap().is_enrolled_active() {
+            println!("🔐 Chưa có hồ sơ giọng chủ nhân — mở đăng ký (5 lần gọi 'Alexa') trước khi lắng nghe.");
+            platform::ensure_overlay_running();
+            let mut wake_eng = UnifiedWakeWordEngine::load_default();
+            daemon::run_enrollment_session(&ctx, wake_eng.as_mut(), silero.as_mut()).await;
+            if !ctx.owner_voice.lock().unwrap().is_enrolled_active() {
+                println!("🔒 Chưa hoàn tất xác minh giọng chủ nhân, dừng chế độ --listen.");
+                return Ok(());
+            }
+        }
         let _ = ctx.whisper.preload();
-        println!("🎙️ Chế độ đàm thoại liên tục (Always-on VAD) - Nói 'tạm biệt' hoặc Ctrl+C để thoát.");
+        println!("🎙️ Chế độ đàm thoại liên tục (Always-on VAD + Xác minh giọng) - Nói 'tạm biệt' hoặc Ctrl+C để thoát.");
         loop {
             play_chime(ChimeType::Wake);
             tokio::time::sleep(tokio::time::Duration::from_millis(250)).await;
@@ -153,12 +253,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("\n🔴 Đang nghe...");
             match ctx.recorder.record(8.0, None) {
                 Ok(samples) if samples.len() >= 3200 => {
+                    let voiced = extract_voiced_speech_i16(&samples, silero.as_mut());
+                    if !pipeline::verify_mic_entrance_speech(
+                        &ctx,
+                        &voiced,
+                        None,
+                        "Always-on Listen",
+                        false,
+                    ) {
+                        play_chime(ChimeType::Error);
+                        continue;
+                    }
                     let t0 = Instant::now();
                     if let Ok(text) = ctx.whisper.transcribe_samples(&samples) {
                         let trimmed = text.trim();
                         if trimmed.is_empty() {
                             continue;
                         }
+                        let _audio_focus =
+                            voice_ai::tools::system::AssistantAudioFocusGuard::acquire(true);
                         println!("👤 Bạn ({:.2?}): \"{}\"", t0.elapsed(), trimmed);
                         if pipeline::is_exit_phrase(trimmed) {
                             let bye = "Tạm biệt bạn nhé! Hẹn gặp lại bạn sau.";
@@ -185,6 +298,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // 7. Chế độ Push-to-Talk văn bản (--push-to-talk)
     if args.push_to_talk {
+        if !ctx.owner_voice.lock().unwrap().is_enrolled_active() {
+            println!("🔒 Chưa xác minh giọng chủ nhân. Hãy chạy './setup.sh' hoặc 'ai-voice' (5 lần gọi 'Alexa') trước.");
+            return Ok(());
+        }
         println!("🎙️ Chế độ tương tác dòng lệnh (Push-to-Talk) - Nhập 'exit' để thoát.");
         let stdin = io::stdin();
         let mut stdout = io::stdout();

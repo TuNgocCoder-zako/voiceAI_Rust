@@ -1,6 +1,8 @@
 use chrono::{Datelike, Local, Timelike};
 use std::fs;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{LazyLock, Mutex};
 
 pub fn is_hyprland() -> bool {
     std::env::var("HYPRLAND_INSTANCE_SIGNATURE").is_ok()
@@ -153,24 +155,124 @@ pub fn get_network_speed_info() -> String {
     "Hiện tại không thể kết nối tới Internet. Bạn hãy kiểm tra lại Wi-Fi hoặc dây mạng nhé.".to_string()
 }
 
-pub fn set_system_volume(percent: u32) {
-    let pct_str = format!("{}%", percent.min(100));
-    // Pipewire wpctl support
-    let _ = Command::new("wpctl")
-        .args(["set-volume", "@DEFAULT_AUDIO_SINK@", &pct_str])
-        .output();
+pub fn get_system_volume_status() -> Option<(u32, bool)> {
+    let out = Command::new("wpctl")
+        .args(["get-volume", "@DEFAULT_AUDIO_SINK@"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let s = String::from_utf8_lossy(&out.stdout);
+    let muted = s.contains("[MUTED]");
+    for tok in s.split_whitespace() {
+        if let Ok(val) = tok.parse::<f32>() {
+            return Some(((val * 100.0).round().clamp(0.0, 150.0) as u32, muted));
+        }
+    }
+    None
 }
 
-pub fn adjust_system_volume(delta: &str) {
-    let _ = Command::new("wpctl")
-        .args(["set-volume", "@DEFAULT_AUDIO_SINK@", delta])
-        .output();
+pub fn format_system_volume_status() -> String {
+    match get_system_volume_status() {
+        Some((pct, true)) => {
+            format!("Âm lượng hiện tại đang ở mức {} phần trăm và đang tắt tiếng.", pct)
+        }
+        Some((pct, false)) => format!("Âm lượng hiện tại đang ở mức {} phần trăm.", pct),
+        None => "Không đọc được mức âm lượng hệ thống lúc này.".to_string(),
+    }
 }
 
-pub fn toggle_system_mute() {
-    let _ = Command::new("wpctl")
+pub fn normalize_wpctl_delta(delta: &str) -> String {
+    let trimmed = delta.trim();
+    let is_down = trimmed.starts_with('-') || trimmed.ends_with('-');
+    let digits: String = trimmed
+        .chars()
+        .filter(|c| c.is_ascii_digit() || *c == '.')
+        .collect();
+    let num = if digits.is_empty() { "10" } else { digits.as_str() };
+    let sign = if is_down { "-" } else { "+" };
+    format!("{}%{}", num, sign)
+}
+
+pub fn set_system_mute(muted: bool) -> bool {
+    let val = if muted { "1" } else { "0" };
+    if Command::new("wpctl")
+        .args(["set-mute", "@DEFAULT_AUDIO_SINK@", val])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    let amix_val = if muted { "mute" } else { "unmute" };
+    Command::new("amixer")
+        .args(["sset", "Master", amix_val])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+pub fn set_system_volume(percent: u32) -> bool {
+    let clamped = percent.min(100);
+    let pct_str = format!("{}%", clamped);
+    let ok = Command::new("wpctl")
+        .args(["set-volume", "-l", "1.0", "@DEFAULT_AUDIO_SINK@", &pct_str])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if ok {
+        if clamped > 0 {
+            let _ = set_system_mute(false);
+        }
+        return true;
+    }
+    Command::new("amixer")
+        .args(["sset", "Master", &pct_str])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+pub fn adjust_system_volume(delta: &str) -> bool {
+    // wpctl đòi hỏi hậu tố dạng "10%+" hoặc "10%-" (tiền tố "+10%" / "-10%" bị báo lỗi cú pháp)
+    let wpctl_arg = normalize_wpctl_delta(delta);
+    let is_up = wpctl_arg.ends_with('+');
+    let ok = Command::new("wpctl")
+        .args(["set-volume", "-l", "1.0", "@DEFAULT_AUDIO_SINK@", &wpctl_arg])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if ok {
+        if is_up {
+            let _ = set_system_mute(false);
+        }
+        return true;
+    }
+    let sign = if is_up { "+" } else { "-" };
+    let num: String = wpctl_arg.chars().filter(|c| c.is_ascii_digit()).collect();
+    let amix_arg = format!("{}%{}", if num.is_empty() { "10" } else { &num }, sign);
+    Command::new("amixer")
+        .args(["sset", "Master", &amix_arg])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+pub fn toggle_system_mute() -> bool {
+    if Command::new("wpctl")
         .args(["set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"])
-        .output();
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    Command::new("amixer")
+        .args(["sset", "Master", "toggle"])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
 }
 
 pub fn adjust_brightness(delta: &str) -> bool {
@@ -253,15 +355,63 @@ pub fn set_asus_profile(profile: &str) -> String {
     "Không thể đổi chế độ hiệu năng. Bạn hãy kiểm tra dịch vụ power-profiles-daemon trên Ubuntu nhé.".to_string()
 }
 
-pub fn lock_screen() {
-    let ok = Command::new("loginctl")
-        .arg("lock-session")
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
+static PENDING_SLEEP_AFTER_REPLY: AtomicBool = AtomicBool::new(false);
 
-    if !ok {
-        let _ = Command::new("gdbus")
+pub fn request_lock_and_sleep() {
+    PENDING_SLEEP_AFTER_REPLY.store(true, Ordering::SeqCst);
+}
+
+pub fn has_pending_sleep() -> bool {
+    PENDING_SLEEP_AFTER_REPLY.load(Ordering::SeqCst)
+}
+
+pub fn cancel_pending_sleep() {
+    PENDING_SLEEP_AFTER_REPLY.store(false, Ordering::SeqCst);
+}
+
+pub fn take_pending_sleep(interrupted: bool) -> bool {
+    let was_pending = PENDING_SLEEP_AFTER_REPLY.swap(false, Ordering::SeqCst);
+    was_pending && !interrupted
+}
+
+fn resolve_graphical_session_id() -> Option<String> {
+    if let Ok(id) = std::env::var("XDG_SESSION_ID") {
+        let trimmed = id.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+
+    let user = std::env::var("USER")
+        .or_else(|_| std::env::var("LOGNAME"))
+        .ok()?;
+    let out = Command::new("loginctl")
+        .args(["show-user", user.trim(), "-p", "Display", "--value"])
+        .output()
+        .ok()?;
+    if out.status.success() {
+        let id = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if !id.is_empty() {
+            return Some(id);
+        }
+    }
+    None
+}
+
+pub fn lock_screen() {
+    let mut locked = false;
+    if let Some(session_id) = resolve_graphical_session_id() {
+        locked = Command::new("loginctl")
+            .args(["lock-session", &session_id])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+    }
+
+    if !locked {
+        locked = Command::new("gdbus")
             .args([
                 "call",
                 "--session",
@@ -274,7 +424,69 @@ pub fn lock_screen() {
             ])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .spawn();
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+    }
+
+    if !locked {
+        let _ = Command::new("loginctl")
+            .arg("lock-sessions")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+pub fn suspend_system() -> bool {
+    if Command::new("systemctl")
+        .arg("suspend")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+    {
+        return true;
+    }
+
+    if Command::new("loginctl")
+        .arg("suspend")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+    {
+        return true;
+    }
+
+    Command::new("gdbus")
+        .args([
+            "call",
+            "--system",
+            "--dest",
+            "org.freedesktop.login1",
+            "--object-path",
+            "/org/freedesktop/login1",
+            "--method",
+            "org.freedesktop.login1.Manager.Suspend",
+            "true",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+/// Khóa màn hình trước rồi đưa máy tính vào chế độ ngủ (Suspend).
+pub fn lock_and_sleep_now() {
+    println!("😴 [Power]: Đang khóa màn hình và đưa máy vào chế độ ngủ (Sleep)...");
+    lock_screen();
+    std::thread::sleep(std::time::Duration::from_millis(400));
+    if !suspend_system() {
+        eprintln!("⚠️ [Power]: Không thể kích hoạt chế độ ngủ (systemctl/loginctl suspend).");
     }
 }
 
@@ -340,11 +552,272 @@ pub fn take_screenshot(mode: &str) -> String {
     "Không tìm thấy công cụ chụp màn hình. Bạn có thể cài thêm gnome-screenshot nhé.".to_string()
 }
 
+#[derive(Default)]
+struct AudioFocusState {
+    paused_players: Vec<String>,
+    muted_stream_ids: Vec<u32>,
+    session_depth: usize,
+    user_explicit_pause: bool,
+}
+
+static AUDIO_FOCUS_STATE: LazyLock<Mutex<AudioFocusState>> =
+    LazyLock::new(|| Mutex::new(AudioFocusState::default()));
+
+/// Tự động tạm dừng tất cả âm thanh/nhạc đang phát trên máy khi trợ lý kích hoạt,
+/// và tự động phát lại đúng các nguồn đó khi hội thoại kết thúc.
+pub struct AssistantAudioFocusGuard {
+    active: bool,
+}
+
+impl AssistantAudioFocusGuard {
+    pub fn acquire(enabled: bool) -> Self {
+        if enabled {
+            pause_all_audio_for_assistant();
+        }
+        Self { active: enabled }
+    }
+}
+
+impl Drop for AssistantAudioFocusGuard {
+    fn drop(&mut self) {
+        if self.active {
+            resume_audio_after_assistant();
+        }
+    }
+}
+
+fn collect_playing_mpris_players() -> Vec<String> {
+    let mut playing = Vec::new();
+    let Ok(list_out) = Command::new("playerctl").arg("-l").output() else {
+        return playing;
+    };
+    if !list_out.status.success() {
+        return playing;
+    }
+    for line in String::from_utf8_lossy(&list_out.stdout).lines() {
+        let p = line.trim();
+        if p.is_empty() {
+            continue;
+        }
+        if let Ok(st) = Command::new("playerctl").args(["-p", p, "status"]).output() {
+            if String::from_utf8_lossy(&st.stdout).trim().eq_ignore_ascii_case("playing") {
+                playing.push(p.to_string());
+            }
+        }
+    }
+    playing
+}
+
+fn find_non_mpris_active_audio_streams(pw_json: &str, paused_players: &[String]) -> Vec<u32> {
+    let Ok(serde_json::Value::Array(nodes)) = serde_json::from_str::<serde_json::Value>(pw_json)
+    else {
+        return Vec::new();
+    };
+
+    let player_prefixes: Vec<String> = paused_players
+        .iter()
+        .map(|p| p.split('.').next().unwrap_or(p).to_lowercase())
+        .collect();
+
+    let mut ids = Vec::new();
+    for node in nodes {
+        if node.get("type").and_then(|v| v.as_str()) != Some("PipeWire:Interface:Node") {
+            continue;
+        }
+        let Some(info) = node.get("info") else {
+            continue;
+        };
+        if info.get("state").and_then(|v| v.as_str()) != Some("running") {
+            continue;
+        }
+        let Some(props) = info.get("props") else {
+            continue;
+        };
+        if props.get("media.class").and_then(|v| v.as_str()) != Some("Stream/Output/Audio") {
+            continue;
+        }
+
+        let props_param = info
+            .get("params")
+            .and_then(|p| p.get("Props"))
+            .and_then(|p| p.as_array())
+            .and_then(|arr| arr.first());
+        let already_muted = props_param
+            .and_then(|obj| obj.get("mute"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+            || props_param
+                .and_then(|obj| obj.get("softMute"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+        if already_muted {
+            continue;
+        }
+
+        let app_name = props
+            .get("application.name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_lowercase();
+        let node_name = props
+            .get("node.name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_lowercase();
+        let bin_name = props
+            .get("application.process.binary")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_lowercase();
+        let media_role = props
+            .get("media.role")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_lowercase();
+
+        let is_self_or_internal = media_role == "assistant"
+            || media_role == "notification"
+            || [
+                "pw-cat",
+                "piper",
+                "espeak",
+                "speech-dispatcher",
+                "echo_cancel",
+                "echo-cancel",
+                "ai-assistant",
+            ]
+            .iter()
+            .any(|kw| app_name.contains(kw) || node_name.contains(kw) || bin_name.contains(kw));
+        if is_self_or_internal {
+            continue;
+        }
+
+        let covered_by_mpris = player_prefixes.iter().any(|pref| {
+            !pref.is_empty()
+                && (app_name.contains(pref) || node_name.contains(pref) || bin_name.contains(pref))
+        });
+        if covered_by_mpris {
+            continue;
+        }
+
+        if let Some(id) = node.get("id").and_then(|v| v.as_u64()) {
+            ids.push(id as u32);
+        }
+    }
+    ids
+}
+
+/// Tắt/bật tiếng tạm thời ở tầng PipeWire `softMute` cho đúng node đang phát,
+/// tránh ghi đè trạng thái `mute: true` vĩnh viễn vào WirePlumber stream-properties.
+fn set_stream_soft_mute(node_id: u32, muted: bool) {
+    let pod = if muted {
+        "{ softMute: true }"
+    } else {
+        "{ softMute: false }"
+    };
+    let ok = Command::new("pw-cli")
+        .args(["set-param", &node_id.to_string(), "Props", pod])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+
+    if !ok {
+        let _ = Command::new("wpctl")
+            .args(["set-mute", &node_id.to_string(), if muted { "1" } else { "0" }])
+            .status();
+    }
+}
+
+pub fn pause_all_audio_for_assistant() {
+    let mut state = AUDIO_FOCUS_STATE.lock().unwrap();
+    state.session_depth += 1;
+    if state.session_depth > 1 {
+        return;
+    }
+
+    state.paused_players.clear();
+    state.muted_stream_ids.clear();
+    state.user_explicit_pause = false;
+
+    let playing = collect_playing_mpris_players();
+    for p in &playing {
+        let _ = Command::new("playerctl").args(["-p", p, "pause"]).status();
+    }
+
+    let mut non_mpris_ids = Vec::new();
+    if let Ok(out) = Command::new("pw-dump").output() {
+        if out.status.success() {
+            let json_str = String::from_utf8_lossy(&out.stdout);
+            non_mpris_ids = find_non_mpris_active_audio_streams(&json_str, &playing);
+            for &id in &non_mpris_ids {
+                set_stream_soft_mute(id, true);
+            }
+        }
+    }
+
+    if !playing.is_empty() || !non_mpris_ids.is_empty() {
+        println!(
+            "⏸️ [Audio Focus]: Đã tạm dừng {} trình phát MPRIS {:?} và {} luồng âm thanh nền.",
+            playing.len(),
+            playing,
+            non_mpris_ids.len()
+        );
+    }
+
+    state.paused_players = playing;
+    state.muted_stream_ids = non_mpris_ids;
+}
+
+pub fn resume_audio_after_assistant() {
+    let (players, stream_ids, skip_mpris_resume) = {
+        let mut state = AUDIO_FOCUS_STATE.lock().unwrap();
+        state.session_depth = state.session_depth.saturating_sub(1);
+        if state.session_depth > 0 {
+            return;
+        }
+        let players = std::mem::take(&mut state.paused_players);
+        let stream_ids = std::mem::take(&mut state.muted_stream_ids);
+        let skip = state.user_explicit_pause;
+        state.user_explicit_pause = false;
+        (players, stream_ids, skip)
+    };
+
+    for &id in &stream_ids {
+        set_stream_soft_mute(id, false);
+    }
+
+    if !skip_mpris_resume {
+        for p in &players {
+            let _ = Command::new("playerctl").args(["-p", p, "play"]).status();
+        }
+        if !players.is_empty() || !stream_ids.is_empty() {
+            println!(
+                "▶️ [Audio Focus]: Đã tự động phát lại {} trình phát MPRIS {:?} và mở {} luồng nền.",
+                players.len(),
+                players,
+                stream_ids.len()
+            );
+        }
+    }
+}
+
 pub fn media_pause() {
-    let _ = Command::new("playerctl").arg("pause").output();
+    {
+        let mut state = AUDIO_FOCUS_STATE.lock().unwrap();
+        state.user_explicit_pause = true;
+        state.paused_players.clear();
+    }
+    let _ = Command::new("playerctl").args(["-a", "pause"]).output();
 }
 
 pub fn media_play() {
+    {
+        let mut state = AUDIO_FOCUS_STATE.lock().unwrap();
+        state.user_explicit_pause = false;
+        state.paused_players.clear();
+    }
     let _ = Command::new("playerctl").arg("play").output();
 }
 
@@ -358,11 +831,11 @@ pub fn media_previous() {
 
 pub fn is_media_playing() -> bool {
     Command::new("playerctl")
-        .arg("status")
+        .args(["-a", "status"])
         .output()
         .map(|out| {
             let s = String::from_utf8_lossy(&out.stdout).to_lowercase();
-            s.contains("playing")
+            s.lines().any(|l| l.trim() == "playing")
         })
         .unwrap_or(false)
 }
@@ -381,4 +854,119 @@ pub fn get_current_media_track() -> String {
         }
     }
     "Hiện tại máy không có bài hát nào đang phát qua trình đa phương tiện.".to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_normalize_wpctl_delta() {
+        assert_eq!(normalize_wpctl_delta("+10%"), "10%+");
+        assert_eq!(normalize_wpctl_delta("-10%"), "10%-");
+        assert_eq!(normalize_wpctl_delta("20%+"), "20%+");
+        assert_eq!(normalize_wpctl_delta("15%-"), "15%-");
+        assert_eq!(normalize_wpctl_delta("-5"), "5%-");
+    }
+
+    #[test]
+    fn test_find_non_mpris_active_audio_streams_filters_properly() {
+        let sample = r#"[
+          {
+            "id": 40,
+            "type": "PipeWire:Interface:Node",
+            "info": {
+              "state": "running",
+              "props": {
+                "media.class": "Stream/Output/Audio",
+                "node.name": "echo_cancel_playback"
+              },
+              "params": { "Props": [ { "mute": false } ] }
+            }
+          },
+          {
+            "id": 91,
+            "type": "PipeWire:Interface:Node",
+            "info": {
+              "state": "running",
+              "props": {
+                "media.class": "Stream/Output/Audio",
+                "application.name": "Spotify",
+                "node.name": "spotify"
+              },
+              "params": { "Props": [ { "mute": false } ] }
+            }
+          },
+          {
+            "id": 92,
+            "type": "PipeWire:Interface:Node",
+            "info": {
+              "state": "running",
+              "props": {
+                "media.class": "Stream/Output/Audio",
+                "application.name": "Discord",
+                "node.name": "WEBRTC VoiceEngine"
+              },
+              "params": { "Props": [ { "mute": false } ] }
+            }
+          },
+          {
+            "id": 93,
+            "type": "PipeWire:Interface:Node",
+            "info": {
+              "state": "running",
+              "props": {
+                "media.class": "Stream/Output/Audio",
+                "application.name": "pw-cat",
+                "node.name": "pw-cat"
+              },
+              "params": { "Props": [ { "mute": false } ] }
+            }
+          },
+          {
+            "id": 94,
+            "type": "PipeWire:Interface:Node",
+            "info": {
+              "state": "running",
+              "props": {
+                "media.class": "Stream/Output/Audio",
+                "media.role": "Assistant",
+                "application.name": "custom-tts"
+              },
+              "params": { "Props": [ { "mute": false, "softMute": false } ] }
+            }
+          },
+          {
+            "id": 95,
+            "type": "PipeWire:Interface:Node",
+            "info": {
+              "state": "running",
+              "props": {
+                "media.class": "Stream/Output/Audio",
+                "application.name": "VLC",
+                "node.name": "vlc"
+              },
+              "params": { "Props": [ { "mute": false, "softMute": true } ] }
+            }
+          }
+        ]"#;
+        let ids = find_non_mpris_active_audio_streams(sample, &["spotify".to_string()]);
+        assert_eq!(ids, vec![92]);
+    }
+
+    #[test]
+    fn test_pending_sleep_flag_lifecycle() {
+        cancel_pending_sleep();
+        assert!(!has_pending_sleep());
+
+        request_lock_and_sleep();
+        assert!(has_pending_sleep());
+        // Khi người dùng ngắt/stop giữa chừng thì hủy sleep
+        assert!(!take_pending_sleep(true));
+        assert!(!has_pending_sleep());
+
+        request_lock_and_sleep();
+        assert!(take_pending_sleep(false));
+        assert!(!has_pending_sleep());
+    }
 }

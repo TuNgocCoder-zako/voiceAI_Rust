@@ -158,7 +158,21 @@ curl -fL "$BASE_OWW/hey_jarvis_v0.1.onnx" -o models/wakeword/hey_jarvis_v0.1.onn
 
 ## 🚀 Hướng dẫn Sử dụng
 
-### 1. Biên dịch và cài đặt
+### 1. Cài đặt nhanh & Xác minh giọng nói (1 lệnh cho máy mới)
+
+> **Lưu ý bảo mật:** Dự án áp dụng cơ chế **khóa cứng mọi hội thoại micro khi chưa xác minh giọng chủ nhân** (`~/.local/share/voice-ai/owner_voice.json`). Khi tải dự án về lần đầu, bạn chỉ cần chạy lệnh ngắn sau từ thư mục gốc:
+
+```bash
+./setup.sh
+```
+
+Script tự động kiểm tra/tải các mô hình còn thiếu (`Silero VAD`, `openWakeWord`, `CAM++ Speaker ID`, `Whisper`, `Piper`), biên dịch bản release, cài đặt lệnh ngắn `ai-voice` / `ai-assistant-rs`, bật dịch vụ `voice-ai` và mở bước gọi **`"Alexa"` 5 lần** để ghi nhớ giọng của bạn.
+
+Sau khi đã xác minh giọng chủ nhân:
+- Mọi lời nói thu từ micro (`Wake Word`, bấm Mic `--trigger`, hỏi tiếp nối Follow-up, `--listen`) đều được đối chiếu giọng trước khi AI phản hồi.
+- Riêng thao tác **xóa tệp/thư mục** yêu cầu duyệt danh sách và nhập **mật khẩu `sudo`** (`pkexec` / `sudo -k`).
+
+Nếu muốn biên dịch thủ công từng bước:
 ```bash
 # Biên dịch bản phát hành release siêu nhẹ (không cần GTK4):
 cargo build --release --bin ai-assistant
@@ -167,8 +181,15 @@ cargo build --release --bin ai-assistant
 ln -sf "$(pwd)/target/release/ai-assistant" ~/.local/bin/ai-assistant-rs
 ```
 
-### 2. Quản lý qua Systemd User Service
+### 2. Quản lý qua Systemd User Service & Lệnh ngắn
 ```bash
+# Lệnh ngắn đăng ký / xác minh lại giọng chủ nhân (5 lần gọi 'Alexa'):
+ai-voice
+# (hoặc: ai-assistant-rs enroll)
+
+# Xem trạng thái hồ sơ giọng chủ nhân:
+ai-voice voice-status
+
 # Xem trạng thái daemon
 systemctl --user status voice-ai
 

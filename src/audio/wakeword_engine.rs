@@ -121,6 +121,18 @@ impl UnifiedWakeWordEngine {
         }
     }
 
+    pub fn cancel_cooldown(&mut self) {
+        match self {
+            #[cfg(feature = "porcupine")]
+            Self::Porcupine { last_trigger, .. } => {
+                *last_trigger = None;
+            }
+            Self::OpenWakeWord { detector, .. } => {
+                detector.cancel_cooldown();
+            }
+        }
+    }
+
     /// Xử lý đúng 512 mẫu f32 [-1.0, 1.0] (32ms @ 16kHz), kèm xác suất Silero VAD hiện tại
     pub fn process_frame_512(
         &mut self,
@@ -183,16 +195,16 @@ impl UnifiedWakeWordEngine {
                 vad_voice_window,
                 last_summary,
             } => {
-                // Giữ cửa sổ giọng người ~960ms (30 khung x 32ms) để mở cổng cho OWW
-                // Ngưỡng vad_prob >= 0.15 bắt trọn giọng nói nhỏ, thì thầm từ xa
-                if vad_prob >= 0.15 {
-                    *vad_voice_window = 30;
+                // Giữ cửa sổ giọng người ~1.1s (35 khung x 32ms) để mở cổng cho OWW
+                // Ngưỡng vad_prob >= 0.10 bắt nhạy cả giọng gọi nhỏ, thì thầm hoặc từ xa
+                if vad_prob >= 0.10 {
+                    *vad_voice_window = 35;
                 } else {
                     *vad_voice_window = vad_voice_window.saturating_sub(1);
                 }
 
                 pcm_queue.extend(frame_512.iter().copied());
-                let mut last_threshold = 0.35;
+                let mut last_threshold = detector.base_threshold();
 
                 while pcm_queue.len() >= OpenWakeWordDetector::FRAME_SAMPLES {
                     let frame_1280: Vec<f32> = pcm_queue
@@ -211,8 +223,8 @@ impl UnifiedWakeWordEngine {
                     }
 
                     if let Some((ww_type, score)) = res.detected {
-                        // VAD-Gate: chỉ chấp nhận khi có giọng người gần đây (hoặc điểm cực cao >= 0.60)
-                        if *vad_voice_window > 0 || score >= 0.60 {
+                        // VAD-Gate: chỉ chấp nhận khi có giọng người gần đây (hoặc điểm cao >= 0.50)
+                        if *vad_voice_window > 0 || score >= 0.50 {
                             return Ok(WakeFrameStatus {
                                 detected: Some(WakeHit {
                                     wake_word: ww_type,

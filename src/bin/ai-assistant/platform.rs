@@ -237,7 +237,7 @@ pub fn ensure_mic_levels() {
                         continue;
                     }
                     if let Some(id) = extract_id(line) {
-                        let _ = Command::new("wpctl").args(["set-volume", &id, "0.20"]).output();
+                        let _ = Command::new("wpctl").args(["set-volume", &id, "0.42"]).output();
                         let _ = Command::new("wpctl").args(["set-mute", &id, "0"]).output();
                     }
                 }
@@ -250,7 +250,7 @@ pub fn ensure_mic_levels() {
         .args(["-c", &card, "sset", "Internal Mic Boost", "0"])
         .output();
     let _ = Command::new("amixer")
-        .args(["-c", &card, "sset", "Capture", "40"])
+        .args(["-c", &card, "sset", "Capture", "56"])
         .output();
 
     // 3. CHỈ đồng bộ mức âm lượng 1.0 cho node ảo EchoCancel_Source (không đè @DEFAULT_AUDIO_SOURCE@ nếu nó là mic vật lý)

@@ -2,7 +2,7 @@ use regex::Regex;
 use std::sync::LazyLock;
 
 pub static BARGE_IN_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b(im lặng|dừng lại|dừng nói|thôi im|tắt tiếng đi|im đi)\b").unwrap()
+    Regex::new(r"(?i)\b(im lặng|dừng lại|dừng nói|thôi im|im đi)\b").unwrap()
 });
 
 pub static IDENTITY_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -46,19 +46,35 @@ pub static NETWORK_SPEED_RE: LazyLock<Regex> = LazyLock::new(|| {
 
 // Volume
 pub static VOLUME_PCT_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(?:đặt|chỉnh|cài)?\s*âm lượng\s*(?:ở\s*mức\s*|về\s*|lên\s*)?(\d{1,3})\s*(?:%|phần trăm)?").unwrap()
+    Regex::new(r"(?i)(?:đặt|chỉnh|cài|vặn|tăng|giảm)?\s*(?:âm lượng|loa|volume)\s*(?:lên\s*|xuống\s*|thêm\s*|bớt\s*|đi\s*|ở\s*mức\s*|về\s*|tới\s*|đến\s*)?(\d{1,3})\s*(?:%|phần trăm)?").unwrap()
+});
+
+pub static VOLUME_MAX_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(?:(?:tăng|vặn|chỉnh|đặt|bật|mở|cho)?\s*(?:âm lượng|loa|volume)\s*(?:lên\s*)?(?:tối đa|max|mát|hết cỡ|cao nhất|cực đại)|(?:tăng|vặn|cho)\s*(?:max|mát|hết cỡ)\s*(?:âm lượng|loa|volume)|max\s*(?:âm lượng|loa|volume))\b").unwrap()
+});
+
+pub static VOLUME_MIN_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(?:(?:giảm|vặn|chỉnh|đặt|hạ|cho)?\s*(?:âm lượng|loa|volume)\s*(?:xuống\s*|về\s*)?(?:tối thiểu|min|nhỏ nhất|thấp nhất)|(?:giảm|vặn|hạ|cho)\s*(?:min|tối thiểu|nhỏ nhất|thấp nhất)\s*(?:âm lượng|loa|volume)|tắt hẳn\s*(?:âm lượng|loa|volume))\b").unwrap()
+});
+
+pub static VOLUME_INFO_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(?:(?:kiểm tra|xem|báo)\s*(?:mức\s*)?(?:âm lượng|volume)|(?:mức\s*)?(?:âm lượng|volume)\s*(?:hiện tại\s*)?(?:là\s*bao nhiêu|bao nhiêu|mấy phần trăm|nhiêu|đang ở mức nào))\b").unwrap()
 });
 
 pub static VOLUME_UP_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b(tăng âm lượng|cho to lên|bật to lên|to tiếng hơn|tăng loa|cho to tí|to hơn nữa|bật to loa|cho to loa|to loa lên|tăng âm)\b").unwrap()
+    Regex::new(r"(?i)\b(tăng âm lượng(?:\s*lên)?|tăng volume|volume lên|cho to lên|bật to lên|to tiếng hơn|tăng loa|cho to tí|to hơn nữa|bật to loa|cho to loa|to loa lên|vặn to(?:\s*loa)?(?:\s*lên)?|tăng âm)\b").unwrap()
 });
 
 pub static VOLUME_DOWN_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b(giảm âm lượng|cho nhỏ lại|bật nhỏ lại|nhỏ tiếng hơn|giảm loa|cho nhỏ tí|bé hơn|nhỏ lại|nhỏ bớt|cho nhỏ loa|nhỏ loa lại|giảm âm)\b").unwrap()
+    Regex::new(r"(?i)\b(giảm âm lượng(?:\s*xuống)?|giảm volume|volume xuống|cho nhỏ lại|bật nhỏ lại|nhỏ tiếng hơn|giảm loa|cho nhỏ tí|bé hơn|nhỏ lại|nhỏ bớt|cho nhỏ loa|nhỏ loa lại|vặn nhỏ(?:\s*loa)?(?:\s*xuống|\s*lại)?|hạ âm lượng|giảm âm)\b").unwrap()
+});
+
+pub static VOLUME_UNMUTE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(bật tiếng|bật lại tiếng|mở lại tiếng|mở tiếng|unmute|bỏ mute|bỏ tắt tiếng|bật âm thanh)\b").unwrap()
 });
 
 pub static VOLUME_MUTE_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b(tắt tiếng|tắt âm|mute|bật tiếng|bật lại tiếng|ngắt tiếng|mở lại tiếng)\b").unwrap()
+    Regex::new(r"(?i)\b(tắt tiếng(?:\s*đi)?|tắt âm|mute|ngắt tiếng|im tiếng)\b").unwrap()
 });
 
 // Media
@@ -97,7 +113,10 @@ pub static ASUS_BALANCED_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i
 pub static BRIGHTNESS_UP_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(tăng độ sáng|cho sáng lên|sáng màn hình hơn|tăng sáng|sáng thêm|sáng lên|màn hình tối quá|cho sáng màn hình|sáng màn hình lên)\b").unwrap());
 pub static BRIGHTNESS_DOWN_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(giảm độ sáng|cho tối bớt|tối màn hình lại|giảm sáng|màn hình chói quá|chói mắt quá|cho tối màn hình)\b").unwrap());
 
-// Lock & Screenshot
+// Lock, Sleep & Screenshot
+pub static SLEEP_PC_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^(?:(?:hãy|cho|đưa)\s+)?(?:(?:tắt\s*(?:máy(?:\s*tính)?|laptop|pc|nguồn))|(?:(?:máy(?:\s*tính)?|laptop|pc)\s+(?:đi\s+)?ngủ)|(?:cho\s+máy(?:\s+tính)?\s+(?:đi\s+)?ngủ)|(?:đưa\s+máy(?:\s+tính)?\s+(?:vào|về)\s+chế\s+độ\s+ngủ)|(?:bật\s+)?chế\s+độ\s+ngủ|(?:ngủ\s+máy)|(?:(?:khóa|lock)\s*(?:máy(?:\s+tính)?|màn\s*hình)?\s*(?:và|rồi|xong|\+)?\s*(?:ngủ|sleep))|(?:lock\s*\(\s*sleep\s*\))|(?:sleep(?:\s+(?:máy(?:\s+tính)?|pc|laptop))?)|(?:suspend(?:\s+(?:máy(?:\s+tính)?|pc|laptop))?))(?:\s+(?:đi|ngay|luôn|hộ|giùm|bạn|nhé|nha))?$").unwrap()
+});
 pub static LOCK_SCREEN_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(khóa màn hình|khóa máy|lock máy|lock màn hình|tôi đi ra ngoài)\b").unwrap());
 pub static SCREENSHOT_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(chụp màn hình|chụp ảnh màn hình|chụp vùng|chụp lại màn hình|chụp một góc)\b").unwrap());
 

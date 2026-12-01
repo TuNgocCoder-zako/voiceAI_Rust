@@ -1,5 +1,4 @@
 use std::io::Write;
-use std::process::{Command, Stdio};
 
 pub enum ChimeType {
     Wake,
@@ -29,23 +28,8 @@ pub fn play_chime(chime: ChimeType) {
         }
     }
 
-    // Stream raw PCM bytes directly to pw-cat (-p --raw)
-    let child = Command::new("pw-cat")
-        .args([
-            "-p",
-            "--raw",
-            "--rate",
-            &sample_rate.to_string(),
-            "--channels",
-            "1",
-            "--format",
-            "s16",
-            "-",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn();
+    // Stream raw PCM bytes directly to pw-cat with Assistant media role
+    let child = crate::speech::spawn_pw_cat_playback(sample_rate);
 
     if let Ok(mut c) = child {
         if let Some(mut stdin) = c.stdin.take() {

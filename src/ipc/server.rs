@@ -13,6 +13,8 @@ pub enum ActionRequest {
     Query { text: String, deep: bool, silent: bool },
     Speak(String),
     Chat,
+    Enroll,
+    ResetVoiceProfile,
 }
 
 pub struct IpcServer {
@@ -126,6 +128,38 @@ impl IpcServer {
                                                 state: Some("speaking".to_string()),
                                             }
                                         }
+                                        "enroll" => {
+                                            let current = state_mgr.get_state().await;
+                                            if current != crate::core::state::AssistantState::Enrolling {
+                                                state_mgr.request_enroll();
+                                                let _ = tx.send(ActionRequest::Enroll).await;
+                                            }
+                                            IpcResponse {
+                                                status: "ok".to_string(),
+                                                message: Some("Voice enrollment started".to_string()),
+                                                state: Some("enrolling".to_string()),
+                                            }
+                                        }
+                                        "voice_reset" => {
+                                            let msg = match crate::audio::reset_saved_owner_profile() {
+                                                Ok(true) => "Đã xóa hồ sơ giọng chủ nhân.".to_string(),
+                                                Ok(false) => "Chưa có hồ sơ giọng chủ nhân nào để xóa.".to_string(),
+                                                Err(e) => e,
+                                            };
+                                            state_mgr.set_owner_enrolled(false);
+                                            state_mgr.reset_chat_to_idle();
+                                            let _ = tx.send(ActionRequest::ResetVoiceProfile).await;
+                                            IpcResponse {
+                                                status: "ok".to_string(),
+                                                message: Some(msg),
+                                                state: Some("idle".to_string()),
+                                            }
+                                        }
+                                        "voice_status" => IpcResponse {
+                                            status: "ok".to_string(),
+                                            message: Some(crate::audio::owner_profile_status_summary()),
+                                            state: Some(state_mgr.get_state().await.to_string()),
+                                        },
                                         _ => IpcResponse {
                                             status: "error".to_string(),
                                             message: Some("Unknown command".to_string()),

@@ -1,13 +1,26 @@
-use clap::Parser;
+use clap::{Parser, Subcommand};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use voice_ai::ai::{ModelRouter, OllamaClient};
-use voice_ai::audio::{AudioRecorder, WhisperEngine};
+use voice_ai::audio::{AudioRecorder, OwnerVoiceManager, SharedOwnerVoice, WhisperEngine};
 use voice_ai::config::Config;
 use voice_ai::core::memory::ConversationHistory;
 use voice_ai::core::state::StateManager;
 use voice_ai::speech::PiperTts;
 use voice_ai::tools::apps::{build_app_index, DesktopApp};
+
+#[derive(Subcommand, Debug, Clone)]
+pub enum CliCommand {
+    /// Đăng ký / xác minh giọng nói chủ nhân (5 lần gọi 'Alexa')
+    #[command(alias = "verify", alias = "auth")]
+    Enroll,
+    /// Xem trạng thái hồ sơ giọng chủ nhân
+    VoiceStatus,
+    /// Xóa hồ sơ giọng chủ nhân đã lưu
+    ResetVoice,
+    /// Kiểm tra trạng thái trợ lý đang chạy nền
+    Status,
+}
 
 #[derive(Parser, Debug)]
 #[command(name = "ai-assistant")]
@@ -15,6 +28,8 @@ use voice_ai::tools::apps::{build_app_index, DesktopApp};
 #[command(version = "3.0.0")]
 #[command(about = "High-Performance Local Voice AI Assistant Daemon for Ubuntu (Rust)")]
 pub struct Args {
+    #[command(subcommand)]
+    pub command: Option<CliCommand>,
     #[arg(short, long, help = "Chế độ bấm Enter để nhập lệnh văn bản (Push-to-Talk)")]
     pub push_to_talk: bool,
 
@@ -65,6 +80,18 @@ pub struct Args {
 
     #[arg(long, help = "Chế độ yên lặng khi truy vấn --query (không phát âm TTS)")]
     pub silent: bool,
+
+    #[arg(long, help = "Đăng ký giọng nói chủ nhân qua 5 lần gọi 'Alexa'")]
+    pub enroll: bool,
+
+    #[arg(long, help = "Xóa hồ sơ giọng nói chủ nhân đã lưu")]
+    pub reset_voice_profile: bool,
+
+    #[arg(long, help = "Xem trạng thái hồ sơ giọng nói chủ nhân")]
+    pub voice_status: bool,
+
+    #[arg(long, help = "Kiểm tra độ khớp một file WAV 16kHz với hồ sơ giọng chủ nhân")]
+    pub verify_wav: Option<std::path::PathBuf>,
 }
 
 #[derive(Clone)]
@@ -74,6 +101,7 @@ pub struct AppContext {
     pub tts: Arc<PiperTts>,
     pub recorder: Arc<AudioRecorder>,
     pub whisper: Arc<WhisperEngine>,
+    pub owner_voice: SharedOwnerVoice,
     pub ollama: Arc<OllamaClient>,
     pub model_router: Arc<ModelRouter>,
     pub history: Arc<Mutex<ConversationHistory>>,
@@ -85,16 +113,21 @@ impl AppContext {
     pub fn new(config: Config, model_override: Option<String>) -> Self {
         let ollama = Arc::new(OllamaClient::new(&config.ollama_url, &config.model));
         let model_router = Arc::new(ModelRouter::new(&config.ollama_url));
+        let mut mgr = OwnerVoiceManager::load_default();
+        let enrolled = mgr.is_enrolled_active();
+        let state_manager = StateManager::new();
+        state_manager.set_owner_enrolled(enrolled);
         Self {
             config,
             app_index: Arc::new(build_app_index()),
             tts: Arc::new(PiperTts::new()),
             recorder: Arc::new(AudioRecorder::new()),
             whisper: Arc::new(WhisperEngine::new()),
+            owner_voice: Arc::new(Mutex::new(mgr)),
             ollama,
             model_router,
-            history: Arc::new(Mutex::new(ConversationHistory::new(3, 120))),
-            state_manager: StateManager::new(),
+            history: Arc::new(Mutex::new(ConversationHistory::new(4, 180))),
+            state_manager,
             model_override,
         }
     }

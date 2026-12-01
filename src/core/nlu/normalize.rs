@@ -70,6 +70,25 @@ static UNACCENTED_INTENT_MAP: LazyLock<Vec<ReplacementRule>> = LazyLock::new(|| 
         (r"(?i)\bduyet\s+web\b", "duyệt web"),
         (r"(?i)\blen\s+mang\b", "trình duyệt"),
         (r"(?i)\bvao\s+mang\b", "trình duyệt"),
+        // Khóa & ngủ / tắt máy
+        (r"(?i)\btat\s+may\s+tinh\b", "tắt máy tính"),
+        (r"(?i)\btat\s+may\b", "tắt máy"),
+        (r"(?i)\btat\s+nguon\b", "tắt nguồn"),
+        (r"(?i)\bcho\s+may(?:\s+tinh)?\s+di\s+ngu\b", "cho máy đi ngủ"),
+        (r"(?i)\bcho\s+may(?:\s+tinh)?\s+ngu\b", "cho máy ngủ"),
+        (r"(?i)\bche\s+do\s+ngu\b", "chế độ ngủ"),
+        (r"(?i)\bkhoa\s+man\s+hinh\b", "khóa màn hình"),
+        (r"(?i)\bkhoa\s+may\b", "khóa máy"),
+        // Hồ sơ giọng chủ nhân
+        (r"(?i)\bdang\s+ky\s+lai\s+giong(?:\s+noi)?\b", "đăng ký lại giọng nói"),
+        (r"(?i)\bdang\s+ky\s+giong\s+chu\s+nhan\b", "đăng ký giọng chủ nhân"),
+        (r"(?i)\bdang\s+ky\s+giong(?:\s+noi)?\b", "đăng ký giọng nói"),
+        (r"(?i)\b(?:đăng\s*ký|dang\s*ky)\s+d[oò]ng\s*n[oố][ií](?:\s+ch[uủ]\s+nh[aâ]n)?\b", "đăng ký giọng nói chủ nhân"),
+        (r"(?i)\b(?:đăng\s*ký|dang\s*ky)\s+d[oò]ng(?:\s+ch[uủ]\s+nh[aâ]n)?\b", "đăng ký giọng chủ nhân"),
+        (r"(?i)^tách\s*(?:nguồn|muôn)[\s.!?]*$", "tắt nguồn"),
+        (r"(?i)^đóng\s*mấy[\s.!?]*$", "tắt máy"),
+        (r"(?i)\bxoa\s+ho\s+so\s+giong(?:\s+noi)?\b", "xóa hồ sơ giọng nói"),
+        (r"(?i)\bkiem\s+tra\s+ho\s+so\s+giong(?:\s+noi)?\b", "kiểm tra hồ sơ giọng nói"),
         // Thời gian & Thời tiết
         (r"(?i)\bmay\s+gio\s+roi\b", "mấy giờ rồi"),
         (r"(?i)\bmay\s+gio\b", "mấy giờ"),
@@ -309,5 +328,11 @@ mod tests {
             clean_user_input("mở giúp mình quản lý tệp đi"),
             "mở quản lý tệp"
         );
+        assert_eq!(
+            clean_user_input("Đăng ký dòng nối chủ nhân."),
+            "đăng ký giọng nói chủ nhân."
+        );
+        assert_eq!(clean_user_input("Tách nguồn"), "tắt nguồn");
+        assert_eq!(clean_user_input("Đóng mấy."), "tắt máy");
     }
 }

@@ -1,17 +1,26 @@
 use crate::ai::ollama::{ToolCall, ToolDefinition};
 use crate::config::Config;
 use crate::core::nlu::router::TIMER_MANAGER;
+use crate::speech::{
+    adjust_voice_speed, list_available_voices_summary, set_voice_by_query, set_voice_speed,
+};
 use crate::tools::apps::{
     close_active_tab, close_active_window, close_specific_app, launch_desktop_app, match_app,
     try_launch_known_binary, AppIndex,
 };
 use crate::tools::dev::{check_docker_containers, check_java_version, get_git_status_summary};
+use crate::tools::files::{
+    cancel_pending_delete, confirm_pending_delete, create_home_file, edit_home_file,
+    format_found_files_list, read_home_file, rename_home_file, request_delete_files,
+    search_home_files, show_in_file_manager,
+};
 use crate::tools::system::{
-    adjust_brightness, adjust_system_volume, get_battery_info, get_clipboard_content, get_cpu_info,
-    get_current_media_track, get_network_speed_info, get_system_hardware_info, get_vietnamese_date,
-    get_vietnamese_time, lock_screen, media_next, media_pause, media_play, media_previous,
-    set_asus_profile, set_bluetooth_state, set_system_volume, set_wifi_state, take_screenshot,
-    toggle_system_mute,
+    adjust_brightness, adjust_system_volume, format_system_volume_status, get_battery_info,
+    get_clipboard_content, get_cpu_info, get_current_media_track, get_network_speed_info,
+    get_system_hardware_info, get_system_volume_status, get_vietnamese_date, get_vietnamese_time,
+    lock_screen, media_next, media_pause, media_play, media_previous, request_lock_and_sleep,
+    set_asus_profile, set_bluetooth_state, set_system_mute, set_system_volume, set_wifi_state,
+    take_screenshot,
 };
 use crate::tools::web::{
     get_weather_info, open_google_search, open_url, open_youtube_search, search_web_live,
@@ -21,79 +30,62 @@ use std::sync::LazyLock;
 
 static TOOL_CONFIG: LazyLock<Config> = LazyLock::new(Config::default);
 
-pub fn assistant_tool_definitions() -> Vec<ToolDefinition> {
+fn core_desktop_tool_definitions() -> Vec<ToolDefinition> {
     vec![
         ToolDefinition::function(
             "open_app_or_website",
-            "Mở một ứng dụng trên Linux (Firefox, Chrome, VS Code, Spotify, Terminal, DBeaver, ONLYOFFICE, Cài đặt, Tệp, Trình duyệt...) hoặc trang web (YouTube, GitHub, Facebook, Gmail, Zalo, TikTok, ChatGPT...) hoặc tìm kiếm trên YouTube/Google.",
+            "Open a Linux desktop app, website shortcut, URL, or search YouTube/Google.",
             json!({
                 "type": "object",
                 "properties": {
-                    "target": {
-                        "type": "string",
-                        "description": "Tên ứng dụng, trang web (vd: 'Spotify', 'trình duyệt', 'GitHub'), hoặc URL."
-                    },
-                    "search_youtube": {
-                        "type": "string",
-                        "description": "Từ khóa cần tìm/phát trên YouTube (nếu người dùng muốn mở bài hát/video trên YouTube)."
-                    },
-                    "search_google": {
-                        "type": "string",
-                        "description": "Từ khóa cần mở tab tìm kiếm trên Google."
-                    }
+                    "target": { "type": "string", "description": "App name, website, or URL." },
+                    "search_youtube": { "type": "string", "description": "YouTube search query." },
+                    "search_google": { "type": "string", "description": "Google search query." }
                 }
             }),
         ),
         ToolDefinition::function(
             "close_app_or_window",
-            "Đóng ứng dụng đang mở, đóng tab hoặc đóng cửa sổ hiện tại.",
+            "Close an app, current window, or active browser tab.",
             json!({
                 "type": "object",
                 "properties": {
-                    "target": {
-                        "type": "string",
-                        "description": "Tên ứng dụng cần đóng, hoặc 'window' cho cửa sổ hiện tại, 'tab' cho tab hiện tại."
-                    }
+                    "target": { "type": "string", "description": "App name, 'window', or 'tab'." }
                 },
                 "required": ["target"]
             }),
         ),
         ToolDefinition::function(
             "system_control",
-            "Điều khiển phần cứng, âm thanh, độ sáng, mạng, media hoặc khóa màn hình/chụp ảnh màn hình.",
+            "Control audio volume, screen brightness, Wi-Fi, Bluetooth, media, lock screen, lock & sleep (suspend PC), screenshot, or ASUS power mode.",
             json!({
                 "type": "object",
                 "properties": {
                     "action": {
                         "type": "string",
                         "enum": [
-                            "volume_up", "volume_down", "volume_set", "volume_mute",
+                            "volume_up", "volume_down", "volume_set", "volume_mute", "volume_unmute",
                             "brightness_up", "brightness_down",
                             "wifi_on", "wifi_off", "bluetooth_on", "bluetooth_off",
                             "media_play", "media_pause", "media_next", "media_prev",
-                            "lock_screen", "screenshot_region", "screenshot_full",
+                            "lock_screen", "lock_and_sleep", "screenshot_region", "screenshot_full",
                             "asus_turbo", "asus_quiet", "asus_balanced"
-                        ],
-                        "description": "Hành động điều khiển hệ thống cần thực thi."
+                        ]
                     },
-                    "percent": {
-                        "type": "integer",
-                        "description": "Mức phần trăm (0-100) dùng khi action là volume_set."
-                    }
+                    "percent": { "type": "integer", "description": "Volume percent 0-100 for volume_set." }
                 },
                 "required": ["action"]
             }),
         ),
         ToolDefinition::function(
             "get_system_info",
-            "Kiểm tra giờ hiện tại, ngày tháng, pin, CPU, RAM/cấu hình máy, tốc độ mạng, Git status, Docker container, Java, clipboard hoặc bài hát đang phát.",
+            "Get current time, date, battery, CPU, RAM, network ping, volume, git status, docker ps, java, clipboard, or media track.",
             json!({
                 "type": "object",
                 "properties": {
                     "topic": {
                         "type": "string",
-                        "enum": ["time", "date", "battery", "cpu", "hardware", "network", "git", "docker", "java", "clipboard", "media"],
-                        "description": "Thông tin cần tra cứu trên máy."
+                        "enum": ["time", "date", "battery", "cpu", "hardware", "network", "volume", "git", "docker", "java", "clipboard", "media"]
                     }
                 },
                 "required": ["topic"]
@@ -101,64 +93,147 @@ pub fn assistant_tool_definitions() -> Vec<ToolDefinition> {
         ),
         ToolDefinition::function(
             "get_weather",
-            "Lấy thông tin thời tiết hiện tại theo thành phố hoặc khu vực.",
+            "Get current weather for a city.",
             json!({
                 "type": "object",
                 "properties": {
-                    "location": {
-                        "type": "string",
-                        "description": "Tên thành phố (vd: 'Hanoi', 'Ho Chi Minh', 'Da Nang')."
-                    }
+                    "location": { "type": "string", "description": "City name." }
                 },
                 "required": ["location"]
             }),
         ),
         ToolDefinition::function(
             "search_web",
-            "Tìm kiếm thông tin thực tế mới nhất trên Internet (DuckDuckGo + Wikipedia tiếng Việt) cho câu hỏi thời sự, kiến thức chưa chắc chắn, giá cả, tin tức, con người, sự kiện.",
+            "Search the web (DuckDuckGo + Vietnamese Wikipedia) for current facts, news, or general knowledge.",
             json!({
                 "type": "object",
                 "properties": {
-                    "query": {
-                        "type": "string",
-                        "description": "Câu truy vấn tìm kiếm rõ ràng."
-                    }
+                    "query": { "type": "string", "description": "Search query." }
                 },
                 "required": ["query"]
             }),
         ),
         ToolDefinition::function(
             "set_timer_or_alarm",
-            "Đặt hẹn giờ đếm ngược, đặt báo thức, kiểm tra hoặc hủy hẹn giờ.",
+            "Create, check, or cancel a countdown timer or alarm.",
             json!({
                 "type": "object",
                 "properties": {
-                    "mode": {
-                        "type": "string",
-                        "enum": ["timer", "alarm", "check", "cancel"],
-                        "description": "timer = đếm ngược (minutes), alarm = báo thức giờ:phút, check = xem, cancel = hủy tất cả."
-                    },
-                    "minutes": {
-                        "type": "number",
-                        "description": "Số phút đếm ngược (cho mode='timer')."
-                    },
-                    "hour": {
-                        "type": "integer",
-                        "description": "Giờ báo thức 0-23 (cho mode='alarm')."
-                    },
-                    "minute": {
-                        "type": "integer",
-                        "description": "Phút báo thức 0-59 (cho mode='alarm')."
-                    },
-                    "label": {
-                        "type": "string",
-                        "description": "Nhãn nhắc nhở tùy chọn."
-                    }
+                    "mode": { "type": "string", "enum": ["timer", "alarm", "check", "cancel"] },
+                    "minutes": { "type": "number" },
+                    "hour": { "type": "integer" },
+                    "minute": { "type": "integer" },
+                    "label": { "type": "string" }
                 },
                 "required": ["mode"]
             }),
         ),
+        ToolDefinition::function(
+            "configure_voice",
+            "Change TTS speaking voice (male/female/regional profiles like ngoc_lan, quang_huy, yen_nhi, minh_anh, thu_ha, thanh_nien) or adjust speaking speed (faster, slower, reset_speed, status).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["set_voice", "next_voice", "faster", "slower", "reset_speed", "status"]
+                    },
+                    "voice": {
+                        "type": "string",
+                        "description": "Voice name, gender, or region when action is 'set_voice' (e.g. 'nam', 'nu', 'ngoc lan', 'quang huy', 'yen nhi', 'mien nam', 'thanh nien')."
+                    }
+                },
+                "required": ["action"]
+            }),
+        ),
     ]
+}
+
+fn file_tool_definitions() -> Vec<ToolDefinition> {
+    vec![
+        ToolDefinition::function(
+            "search_home_files",
+            "Search files in allowed home directories (Documents, Tài liệu, Downloads, Projects).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "Filename or extension keyword (e.g. 'CV PDF', 'bao cao')." },
+                    "limit": { "type": "integer", "description": "Max results (default 8)." }
+                },
+                "required": ["query"]
+            }),
+        ),
+        ToolDefinition::function(
+            "read_home_file",
+            "Read text/markdown/code content of a file inside allowed home directories.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "target": { "type": "string", "description": "File path or filename." }
+                },
+                "required": ["target"]
+            }),
+        ),
+        ToolDefinition::function(
+            "manage_home_file",
+            "Create, rename, or edit a file in allowed home folders (saves .bak backup before edits, blocks overwriting duplicate names).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["create", "rename", "append", "replace_text", "overwrite"] },
+                    "target": { "type": "string", "description": "Target filename or path." },
+                    "new_name": { "type": "string", "description": "New filename (no slash) when action=rename." },
+                    "content": { "type": "string", "description": "Text content for create/append/replace_text/overwrite." },
+                    "old_text": { "type": "string", "description": "Original substring when action=replace_text." }
+                },
+                "required": ["action", "target"]
+            }),
+        ),
+        ToolDefinition::function(
+            "delete_home_files",
+            "Two-step safe file delete: call action=request first to list matching files; only call action=confirm after user approves in a later turn (opens checklist + sudo password prompt).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["request", "confirm", "cancel"] },
+                    "targets": { "type": "array", "items": { "type": "string" }, "description": "Keywords or paths to stage for deletion." },
+                    "indices": { "type": "array", "items": { "type": "integer" }, "description": "Optional 1-based item numbers approved by user." }
+                },
+                "required": ["action"]
+            }),
+        ),
+    ]
+}
+
+pub fn assistant_tool_definitions() -> Vec<ToolDefinition> {
+    let mut all = core_desktop_tool_definitions();
+    all.extend(file_tool_definitions());
+    all
+}
+
+/// Chọn lọc nhóm tool gọn nhất theo ngữ cảnh câu hỏi để tăng tốc độ suy luận và độ chính xác của mô hình nhỏ.
+pub fn contextual_tool_definitions(prompt: &str, has_pending_delete: bool) -> Vec<ToolDefinition> {
+    let low = prompt.to_lowercase();
+    let is_file_ctx = has_pending_delete
+        || [
+            "file", "tệp", "tập tin", "thư mục", "folder", "tài liệu", "đổi tên",
+            "home/", "~/", ".txt", ".md", ".pdf", ".doc", ".docx", ".php", ".sql",
+            ".rs", ".json", ".yaml", ".toml", ".py", ".bak",
+        ]
+        .iter()
+        .any(|&kw| low.contains(kw))
+        || (["tìm ", "đọc ", "tạo ", "sửa ", "xóa ", "xoá ", "show ", "hiện ", "hiển thị "]
+            .iter()
+            .any(|&v| low.contains(v))
+            && ["bản", "ghi chú", "cv", "báo cáo", "tài liệu", "demo", "home"]
+                .iter()
+                .any(|&k| low.contains(k)));
+
+    if is_file_ctx {
+        file_tool_definitions()
+    } else {
+        core_desktop_tool_definitions()
+    }
 }
 
 fn parse_args_object(raw: &Value) -> Value {
@@ -245,12 +320,22 @@ pub async fn execute_tool_call(call: &ToolCall, app_index: &AppIndex) -> String 
                 .unwrap_or("");
             match action {
                 "volume_up" => {
-                    adjust_system_volume("+10%");
-                    "Đã tăng âm lượng lên 10%.".to_string()
+                    if adjust_system_volume("10%+") {
+                        get_system_volume_status()
+                            .map(|(cur, _)| format!("Đã tăng âm lượng lên mức {}%.", cur))
+                            .unwrap_or_else(|| "Đã tăng âm lượng lên 10%.".to_string())
+                    } else {
+                        "Không thể tăng âm lượng hệ thống lúc này.".to_string()
+                    }
                 }
                 "volume_down" => {
-                    adjust_system_volume("-10%");
-                    "Đã giảm âm lượng xuống 10%.".to_string()
+                    if adjust_system_volume("10%-") {
+                        get_system_volume_status()
+                            .map(|(cur, _)| format!("Đã giảm âm lượng xuống mức {}%.", cur))
+                            .unwrap_or_else(|| "Đã giảm âm lượng xuống 10%.".to_string())
+                    } else {
+                        "Không thể giảm âm lượng hệ thống lúc này.".to_string()
+                    }
                 }
                 "volume_set" => {
                     let pct = args
@@ -258,12 +343,25 @@ pub async fn execute_tool_call(call: &ToolCall, app_index: &AppIndex) -> String 
                         .and_then(|v| v.as_u64())
                         .unwrap_or(50)
                         .min(100) as u32;
-                    set_system_volume(pct);
-                    format!("Đã đặt âm lượng ở mức {}%.", pct)
+                    if set_system_volume(pct) {
+                        format!("Đã đặt âm lượng ở mức {}%.", pct)
+                    } else {
+                        "Không thể đặt âm lượng hệ thống lúc này.".to_string()
+                    }
                 }
                 "volume_mute" => {
-                    toggle_system_mute();
-                    "Đã bật/tắt tiếng hệ thống.".to_string()
+                    if set_system_mute(true) {
+                        "Đã tắt tiếng hệ thống.".to_string()
+                    } else {
+                        "Không thể tắt tiếng hệ thống lúc này.".to_string()
+                    }
+                }
+                "volume_unmute" => {
+                    if set_system_mute(false) {
+                        "Đã bật lại âm thanh hệ thống.".to_string()
+                    } else {
+                        "Không thể bật lại âm thanh hệ thống lúc này.".to_string()
+                    }
                 }
                 "brightness_up" => {
                     if adjust_brightness("+10%") {
@@ -315,6 +413,10 @@ pub async fn execute_tool_call(call: &ToolCall, app_index: &AppIndex) -> String 
                     lock_screen();
                     "Đã khóa màn hình.".to_string()
                 }
+                "lock_and_sleep" => {
+                    request_lock_and_sleep();
+                    "Đã lên lịch khóa màn hình và đưa máy về chế độ ngủ ngay sau khi trả lời xong.".to_string()
+                }
                 "screenshot_region" => take_screenshot("region"),
                 "screenshot_full" => take_screenshot("full"),
                 "asus_turbo" => set_asus_profile("Performance"),
@@ -337,6 +439,7 @@ pub async fn execute_tool_call(call: &ToolCall, app_index: &AppIndex) -> String 
                 "cpu" => get_cpu_info(),
                 "hardware" => get_system_hardware_info(),
                 "network" => get_network_speed_info(),
+                "volume" => format_system_volume_status(),
                 "git" => get_git_status_summary(),
                 "docker" => check_docker_containers(),
                 "java" => check_java_version(),
@@ -387,6 +490,137 @@ pub async fn execute_tool_call(call: &ToolCall, app_index: &AppIndex) -> String 
                 "cancel" => TIMER_MANAGER.cancel_all(),
                 _ => TIMER_MANAGER.check_timers(),
             }
+        }
+
+        "configure_voice" => {
+            let action = args
+                .get("action")
+                .and_then(|v| v.as_str())
+                .unwrap_or("status");
+            match action {
+                "set_voice" => {
+                    let voice = args.get("voice").and_then(|v| v.as_str()).unwrap_or("");
+                    set_voice_by_query(voice).unwrap_or_else(|e| e)
+                }
+                "next_voice" => set_voice_by_query("khác").unwrap_or_else(|e| e),
+                "faster" => adjust_voice_speed(0.15),
+                "slower" => adjust_voice_speed(-0.15),
+                "reset_speed" => set_voice_speed(1.15),
+                _ => list_available_voices_summary(),
+            }
+        }
+
+        "search_home_files" => {
+            let query = args
+                .get("query")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(5).min(10) as usize;
+            tokio::task::spawn_blocking(move || {
+                let hits = search_home_files(&query, limit);
+                if hits.is_empty() {
+                    format!(
+                        "Không tìm thấy tệp nào khớp với '{}' trong các thư mục làm việc thuộc Home.",
+                        query
+                    )
+                } else {
+                    let paths: Vec<std::path::PathBuf> = hits.iter().map(|h| h.path.clone()).collect();
+                    show_in_file_manager(&paths);
+                    format!(
+                        "Tìm thấy {} mục phù hợp (đã mở ứng dụng Thư mục hiển thị):\n{}",
+                        hits.len(),
+                        format_found_files_list(&hits)
+                    )
+                }
+            })
+            .await
+            .unwrap_or_else(|_| "Lỗi khi tìm kiếm tệp.".to_string())
+        }
+
+        "read_home_file" => {
+            let target = args
+                .get("target")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            tokio::task::spawn_blocking(move || read_home_file(&target))
+                .await
+                .unwrap_or_else(|_| "Lỗi khi đọc tệp.".to_string())
+        }
+
+        "manage_home_file" => {
+            let action = args
+                .get("action")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let target = args
+                .get("target")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let new_name = args
+                .get("new_name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let content = args
+                .get("content")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let old_text = args
+                .get("old_text")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+
+            tokio::task::spawn_blocking(move || match action.as_str() {
+                "create" => create_home_file(&target, &content),
+                "rename" => rename_home_file(&target, &new_name),
+                "append" | "replace_text" | "replace" | "overwrite" => {
+                    edit_home_file(&target, &action, &content, old_text.as_deref())
+                }
+                other => format!("Hành động '{}' không được hỗ trợ.", other),
+            })
+            .await
+            .unwrap_or_else(|_| "Lỗi khi thao tác tệp.".to_string())
+        }
+
+        "delete_home_files" => {
+            let action = args
+                .get("action")
+                .and_then(|v| v.as_str())
+                .unwrap_or("request")
+                .to_string();
+            let mut targets: Vec<String> = args
+                .get("targets")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if targets.is_empty() {
+                if let Some(single) = args.get("target").and_then(|v| v.as_str()) {
+                    targets.push(single.to_string());
+                }
+            }
+            let indices: Option<Vec<usize>> = args.get("indices").and_then(|v| v.as_array()).map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_u64().map(|n| n as usize))
+                    .collect()
+            });
+
+            tokio::task::spawn_blocking(move || match action.as_str() {
+                "request" => request_delete_files(&targets),
+                "confirm" => confirm_pending_delete(indices.as_deref()),
+                "cancel" => cancel_pending_delete(),
+                other => format!("Hành động xóa '{}' không hợp lệ.", other),
+            })
+            .await
+            .unwrap_or_else(|_| "Lỗi khi xử lý xóa tệp.".to_string())
         }
 
         other => format!("Tool '{}' chưa được hỗ trợ.", other),

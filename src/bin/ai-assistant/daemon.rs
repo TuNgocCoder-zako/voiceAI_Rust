@@ -1,8 +1,12 @@
 use super::context::AppContext;
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Instant;
 use voice_ai::audio::{
-    detect_wake_word, AudioRecorder, SileroVad, UnifiedWakeWordEngine, WhisperEngine,
+    cosine_similarity, detect_wake_word, evaluate_sample_quality,
+    extract_active_speech_from_frames, l2_normalize, take_voice_enrollment_request,
+    AudioRecorder, SileroVad, UnifiedWakeWordEngine, VerifyOutcome, WakeWordType, WhisperEngine,
+    ENROLL_REQUIRED_SHOTS,
 };
 use voice_ai::core::nlu::fast_path_nlu;
 use voice_ai::core::nlu::router::TIMER_MANAGER;
@@ -70,6 +74,7 @@ pub async fn run_daemon(ctx: AppContext) -> Result<(), Box<dyn std::error::Error
             }
             ActionRequest::Stop => {
                 println!("⏹️ Nhận sự kiện Stop: Đã dừng.");
+                voice_ai::tools::system::cancel_pending_sleep();
                 ctx.state_manager.stop_all();
                 ctx.state_manager.set_state(AssistantState::Idle, None).await;
             }
@@ -77,6 +82,8 @@ pub async fn run_daemon(ctx: AppContext) -> Result<(), Box<dyn std::error::Error
                 println!("🔄 Nhận sự kiện Relisten: Dừng tác vụ cũ và mở mic nghe lượt mới...");
             }
             ActionRequest::Speak(text) => {
+                let focus_guard =
+                    voice_ai::tools::system::AssistantAudioFocusGuard::acquire(true);
                 if ctx.tts.is_speaking() {
                     ctx.state_manager.stop_all();
                     tokio::time::sleep(tokio::time::Duration::from_millis(80)).await;
@@ -85,6 +92,7 @@ pub async fn run_daemon(ctx: AppContext) -> Result<(), Box<dyn std::error::Error
 
                 let act_ctx = ctx.clone();
                 tokio::spawn(async move {
+                    let _audio_focus = focus_guard;
                     act_ctx
                         .state_manager
                         .set_state_full(AssistantState::Speaking, Some(text.clone()), None)
@@ -104,6 +112,11 @@ pub async fn run_daemon(ctx: AppContext) -> Result<(), Box<dyn std::error::Error
                 });
             }
             ActionRequest::Chat => {
+                if !ctx.owner_voice.lock().unwrap().is_enrolled_active() {
+                    println!("🔒 [Owner Voice]: Chưa xác minh giọng chủ nhân — khóa Chat và chuyển sang đăng ký giọng.");
+                    ctx.state_manager.request_enroll();
+                    continue;
+                }
                 println!("💬 Nhận sự kiện Chat: Bật giao diện nhập văn bản...");
                 ctx.state_manager.trigger_chat();
                 tokio::spawn(async {
@@ -119,7 +132,33 @@ pub async fn run_daemon(ctx: AppContext) -> Result<(), Box<dyn std::error::Error
                 });
             }
             ActionRequest::Query { text, deep, silent } => {
+                if !ctx.owner_voice.lock().unwrap().is_enrolled_active() {
+                    println!("🔒 [Owner Voice]: Từ chối truy vấn '{}' — chưa xác minh giọng chủ nhân.", text);
+                    let low = text.to_lowercase();
+                    if low.contains("đăng ký giọng") || low.contains("xác minh giọng") {
+                        ctx.state_manager.request_enroll();
+                    } else {
+                        let msg = "Chưa xác minh giọng chủ nhân. Chạy './setup.sh' hoặc 'ai-voice' để đăng ký trước.";
+                        let st = ctx.state_manager.clone();
+                        tokio::spawn(async move {
+                            st.set_state_full(
+                                AssistantState::Speaking,
+                                Some(msg.to_string()),
+                                None,
+                            )
+                            .await;
+                            tokio::time::sleep(tokio::time::Duration::from_millis(2000)).await;
+                            if st.get_state_sync() == AssistantState::Speaking {
+                                st.set_state(AssistantState::Idle, None).await;
+                            }
+                        });
+                    }
+                    continue;
+                }
+                let focus_guard =
+                    voice_ai::tools::system::AssistantAudioFocusGuard::acquire(!silent);
                 if ctx.tts.is_speaking() || ctx.state_manager.get_state_sync() != AssistantState::Idle {
+                    voice_ai::tools::system::cancel_pending_sleep();
                     ctx.state_manager.stop_all();
                     tokio::time::sleep(tokio::time::Duration::from_millis(80)).await;
                 }
@@ -127,14 +166,8 @@ pub async fn run_daemon(ctx: AppContext) -> Result<(), Box<dyn std::error::Error
 
                 let act_ctx = ctx.clone();
                 tokio::spawn(async move {
-                    act_ctx
-                        .state_manager
-                        .set_state_full(
-                            AssistantState::Thinking,
-                            Some("Đang xử lý...".to_string()),
-                            Some(text.clone()),
-                        )
-                        .await;
+                    let _ = voice_ai::tools::files::advance_user_turn();
+                    println!("👤 Bạn (Text/IPC): \"{}\"", text);
 
                     let (handled, rep) = if deep {
                         (false, String::new())
@@ -147,6 +180,8 @@ pub async fn run_daemon(ctx: AppContext) -> Result<(), Box<dyn std::error::Error
                     };
 
                     if handled {
+                        let enrolled_now = act_ctx.owner_voice.lock().unwrap().is_enrolled_active();
+                        act_ctx.state_manager.set_owner_enrolled(enrolled_now);
                         println!("🤖 [Fast-Path]: {}", rep);
                         act_ctx
                             .state_manager
@@ -179,7 +214,16 @@ pub async fn run_daemon(ctx: AppContext) -> Result<(), Box<dyn std::error::Error
                         )
                         .await;
                     }
+                    crate::pipeline::finalize_audio_and_power(&act_ctx, focus_guard).await;
                 });
+            }
+            ActionRequest::Enroll => {
+                println!("🎙️ Nhận sự kiện Enroll: Chuẩn bị quy trình đăng ký giọng chủ nhân (5 lần gọi Alexa)...");
+            }
+            ActionRequest::ResetVoiceProfile => {
+                ctx.owner_voice.lock().unwrap().reload_if_dirty();
+                ctx.state_manager.set_owner_enrolled(false);
+                println!("🔓 [Owner Voice]: Đã xóa hồ sơ giọng chủ nhân qua IPC.");
             }
         }
     }
@@ -207,8 +251,75 @@ pub async fn run_wake_word_loop(
     let mut cached_music_playing = false;
     let mut last_heartbeat = Instant::now();
     let mut last_vad_log = Instant::now() - std::time::Duration::from_secs(5);
+    let mut high_clipping_frames: u32 = 0;
+    let mut last_mic_autofix = Instant::now() - std::time::Duration::from_secs(30);
+    let mut wake_ring: VecDeque<([f32; SileroVad::CHUNK_SAMPLES], f32)> =
+        VecDeque::with_capacity(64);
+
+    // Chạy lại ensure_mic_levels sau 3s khi luồng cpal đã mở để chặn WirePlumber tự khôi phục gain cũ
+    std::thread::spawn(|| {
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        crate::platform::ensure_mic_levels();
+    });
+
+    let mut last_passive_enroll_attempt: Option<Instant> = None;
+
+    // Lần đầu cài đặt / chưa có hồ sơ giọng: tự mở xác minh 5 lần gọi 'Alexa' trước khi cho phép trò chuyện
+    if !ctx.owner_voice.lock().unwrap().is_enrolled_active()
+        && ctx.owner_voice.lock().unwrap().is_model_available()
+        && wake_engine.is_some()
+        && !ctx.state_manager.has_enroll_trigger()
+    {
+        println!(
+            "🔐 [Owner Voice]: Chưa phát hiện hồ sơ giọng chủ nhân — tự mở bước đăng ký giọng (5 lần gọi 'Alexa')..."
+        );
+        tokio::time::sleep(tokio::time::Duration::from_millis(900)).await;
+        if !ctx.state_manager.is_interrupted() && !ctx.owner_voice.lock().unwrap().is_enrolled_active()
+        {
+            ctx.state_manager.take_enroll_trigger();
+            let _ = take_voice_enrollment_request();
+            run_enrollment_session(&ctx, wake_engine.as_mut(), silero_vad.as_mut()).await;
+            last_passive_enroll_attempt = Some(Instant::now());
+            wake_ring.clear();
+            if let Some(eng) = wake_engine.as_mut() {
+                eng.reset();
+            }
+            if let Some(v) = silero_vad.as_mut() {
+                v.reset();
+            }
+            ctx.recorder.flush();
+        }
+    }
 
     loop {
+        // 0. Ưu tiên xử lý quy trình đăng ký giọng chủ nhân (5 lần gọi Alexa)
+        if ctx.state_manager.has_enroll_trigger() || take_voice_enrollment_request() {
+            for _ in 0..20 {
+                if !ctx.tts.is_speaking() {
+                    break;
+                }
+                tokio::time::sleep(tokio::time::Duration::from_millis(25)).await;
+            }
+            ctx.state_manager.take_enroll_trigger();
+            let _ = take_voice_enrollment_request();
+            ctx.state_manager.reset_interrupt();
+
+            run_enrollment_session(&ctx, wake_engine.as_mut(), silero_vad.as_mut()).await;
+            ctx.state_manager.take_enroll_trigger();
+            ctx.state_manager.take_manual_trigger();
+            let _ = take_voice_enrollment_request();
+            wake_ring.clear();
+            if let Some(eng) = wake_engine.as_mut() {
+                eng.reset();
+            }
+            if let Some(v) = silero_vad.as_mut() {
+                v.reset();
+            }
+            ctx.recorder.flush();
+            tokio::time::sleep(tokio::time::Duration::from_millis(300)).await;
+            continue;
+        }
+
         // 1. Ưu tiên xử lý kích hoạt thủ công (--trigger / --relisten)
         if ctx.state_manager.has_manual_trigger() {
             for _ in 0..20 {
@@ -220,19 +331,30 @@ pub async fn run_wake_word_loop(
             ctx.state_manager.take_manual_trigger();
             ctx.state_manager.reset_interrupt();
 
-            crate::pipeline::capture_and_handle_followup(
-                &ctx,
-                "Manual Trigger",
-                silero_vad.as_mut(),
-                false,
-            )
-            .await;
+            if !ctx.owner_voice.lock().unwrap().is_enrolled_active() {
+                println!(
+                    "🔒 [Owner Voice]: Chưa đăng ký giọng chủ nhân — mở quy trình đăng ký trước khi trò chuyện."
+                );
+                run_enrollment_session(&ctx, wake_engine.as_mut(), silero_vad.as_mut()).await;
+                last_passive_enroll_attempt = Some(Instant::now());
+            } else {
+                crate::pipeline::capture_and_handle_followup(
+                    &ctx,
+                    "Manual Trigger",
+                    silero_vad.as_mut(),
+                    false,
+                )
+                .await;
+            }
 
+            wake_ring.clear();
             if let Some(eng) = wake_engine.as_mut() {
                 eng.reset();
             }
             ctx.recorder.flush();
-            tokio::time::sleep(tokio::time::Duration::from_millis(400)).await;
+            if !ctx.state_manager.has_manual_trigger() && !ctx.state_manager.has_enroll_trigger() {
+                tokio::time::sleep(tokio::time::Duration::from_millis(350)).await;
+            }
             continue;
         }
 
@@ -243,9 +365,10 @@ pub async fn run_wake_word_loop(
                 continue;
             }
             tokio::time::sleep(tokio::time::Duration::from_millis(150)).await;
-            if !ctx.state_manager.has_manual_trigger() {
+            if !ctx.state_manager.has_manual_trigger() && !ctx.state_manager.has_enroll_trigger() {
                 ctx.state_manager.reset_interrupt();
             }
+            wake_ring.clear();
             if let Some(eng) = wake_engine.as_mut() {
                 eng.reset();
             }
@@ -256,6 +379,7 @@ pub async fn run_wake_word_loop(
         // 3. Tạm nghỉ khi hệ thống đang bận xử lý / phát TTS
         if ctx.tts.is_speaking() || ctx.state_manager.get_state_sync() != AssistantState::Idle {
             tokio::time::sleep(tokio::time::Duration::from_millis(120)).await;
+            wake_ring.clear();
             if let Some(eng) = wake_engine.as_mut() {
                 eng.reset();
             }
@@ -278,6 +402,28 @@ pub async fn run_wake_word_loop(
                         .as_mut()
                         .and_then(|v| v.process_chunk(&frame_512).ok())
                         .unwrap_or(1.0);
+
+                    if wake_ring.len() >= 60 {
+                        wake_ring.pop_front();
+                    }
+                    wake_ring.push_back((frame_512, vad_prob));
+
+                    if (rms >= 0.14 && vad_prob < 0.12) || rms >= 0.35 {
+                        high_clipping_frames = high_clipping_frames.saturating_add(1);
+                        if high_clipping_frames >= 25
+                            && last_mic_autofix.elapsed() >= std::time::Duration::from_secs(20)
+                        {
+                            println!(
+                                "🔧 [Audio]: Phát hiện mic bị quá tải/tăng gain đột biến (RMS={:.3}, VAD={:.2}) -> Tự động hạ Capture/Boost chống rè.",
+                                rms, vad_prob
+                            );
+                            high_clipping_frames = 0;
+                            last_mic_autofix = Instant::now();
+                            std::thread::spawn(crate::platform::ensure_mic_levels);
+                        }
+                    } else {
+                        high_clipping_frames = 0;
+                    }
 
                     match engine.process_frame_512(&frame_512, vad_prob, cached_music_playing) {
                         Ok(res) => {
@@ -312,15 +458,96 @@ pub async fn run_wake_word_loop(
                                     if cached_music_playing { " 🎵" } else { "" }
                                 );
 
-                                crate::pipeline::capture_and_handle_followup(
+                                let mut needs_enrollment = false;
+                                let (owner_allowed, owner_stage1_score) = {
+                                    let mut owner_mgr = ctx.owner_voice.lock().unwrap();
+                                    if owner_mgr.is_enrolled_active() {
+                                        let clip = extract_active_speech_from_frames(
+                                            wake_ring.make_contiguous(),
+                                        );
+                                        match owner_mgr.verify_samples_f32(&clip, false, true) {
+                                            VerifyOutcome::Accepted {
+                                                score,
+                                                threshold,
+                                                adapted,
+                                            } => {
+                                                println!(
+                                                    "🔐 [Owner Voice]: Khớp chủ nhân (score={:.3} >= {:.3}{})",
+                                                    score,
+                                                    threshold,
+                                                    if adapted { ", đã thích nghi" } else { "" }
+                                                );
+                                                (true, Some(score))
+                                            }
+                                            VerifyOutcome::Rejected { score, threshold } => {
+                                                println!(
+                                                    "🚫 [Owner Voice]: Im lặng bỏ qua — không khớp giọng chủ nhân (score={:.3} < {:.3})",
+                                                    score, threshold
+                                                );
+                                                (false, None)
+                                            }
+                                            VerifyOutcome::AudioError(err) => {
+                                                println!(
+                                                    "🚫 [Owner Voice]: Im lặng bỏ qua — mẫu wake word không hợp lệ ({})",
+                                                    err
+                                                );
+                                                (false, None)
+                                            }
+                                            VerifyOutcome::NotEnrolled => {
+                                                needs_enrollment = true;
+                                                (false, None)
+                                            }
+                                        }
+                                    } else {
+                                        needs_enrollment = true;
+                                        (false, None)
+                                    }
+                                };
+
+                                if needs_enrollment {
+                                    println!("🔒 [Owner Voice]: Chưa đăng ký giọng chủ nhân — khóa mở hội thoại AI.");
+                                    wake_ring.clear();
+                                    engine.reset();
+                                    engine.cancel_cooldown();
+                                    if let Some(v) = silero_vad.as_mut() {
+                                        v.reset();
+                                    }
+                                    ctx.recorder.flush();
+                                    let allow_prompt = last_passive_enroll_attempt
+                                        .map(|t| t.elapsed() >= std::time::Duration::from_secs(15))
+                                        .unwrap_or(true);
+                                    if allow_prompt {
+                                        last_passive_enroll_attempt = Some(Instant::now());
+                                        ctx.state_manager.request_enroll();
+                                    }
+                                    continue;
+                                }
+
+                                if !owner_allowed {
+                                    wake_ring.clear();
+                                    engine.reset();
+                                    engine.cancel_cooldown();
+                                    if let Some(v) = silero_vad.as_mut() {
+                                        v.reset();
+                                    }
+                                    ctx.recorder.flush();
+                                    continue;
+                                }
+
+                                wake_ring.clear();
+                                crate::pipeline::capture_and_handle_followup_with_stage1(
                                     &ctx,
                                     &format!("{}: {}", hit.backend, hit.wake_word.name()),
                                     silero_vad.as_mut(),
                                     true, // Cho phép nói liền 1 hơi!
+                                    owner_stage1_score,
                                 )
                                 .await;
 
-                                if !ctx.state_manager.has_manual_trigger() && !ctx.tts.is_speaking() {
+                                if !ctx.state_manager.has_manual_trigger()
+                                    && !ctx.state_manager.has_enroll_trigger()
+                                    && !ctx.tts.is_speaking()
+                                {
                                     ctx.state_manager.set_state(AssistantState::Idle, None).await;
                                 }
 
@@ -329,7 +556,11 @@ pub async fn run_wake_word_loop(
                                     v.reset();
                                 }
                                 ctx.recorder.flush();
-                                tokio::time::sleep(tokio::time::Duration::from_millis(350)).await;
+                                if !ctx.state_manager.has_manual_trigger()
+                                    && !ctx.state_manager.has_enroll_trigger()
+                                {
+                                    tokio::time::sleep(tokio::time::Duration::from_millis(350)).await;
+                                }
                             }
                         }
                         Err(e) => eprintln!("⚠️ Lỗi Wake Word ({}): {}", engine.backend_name(), e),
@@ -364,6 +595,23 @@ pub async fn run_wake_word_loop(
                     if !trimmed.is_empty() {
                         println!("🎧 [Mic]: \"{}\"", trimmed);
                         if let Some((wake_word, cmd)) = detect_wake_word(trimmed) {
+                            if !ctx.owner_voice.lock().unwrap().is_enrolled_active() {
+                                println!("🔒 [Owner Voice]: Chưa xác minh giọng chủ nhân — bỏ qua lệnh wake word dự phòng.");
+                                continue;
+                            }
+                            let voiced = voice_ai::audio::extract_voiced_speech_i16(
+                                &samples,
+                                silero_vad.as_mut(),
+                            );
+                            if !crate::pipeline::verify_mic_entrance_speech(
+                                &ctx,
+                                &voiced,
+                                None,
+                                &format!("Whisper Wake: {}", wake_word.name()),
+                                false,
+                            ) {
+                                continue;
+                            }
                             if cmd.is_empty() {
                                 crate::pipeline::capture_and_handle_followup(
                                     &ctx,
@@ -377,26 +625,324 @@ pub async fn run_wake_word_loop(
                                     ctx.state_manager.set_state(AssistantState::Idle, None).await;
                                 }
                             } else {
+                                let audio_focus =
+                                    voice_ai::tools::system::AssistantAudioFocusGuard::acquire(true);
                                 play_chime(ChimeType::Wake);
-                                ctx.state_manager
-                                    .set_state_full(
-                                        AssistantState::Thinking,
-                                        Some("Đang xử lý...".to_string()),
-                                        Some(cmd.clone()),
+                                let keep_alive = crate::pipeline::is_continuous_chat_enabled()
+                                    && !crate::pipeline::should_end_session_after_command(&cmd);
+                                let should_continue =
+                                    crate::pipeline::execute_voice_command_session(
+                                        &ctx,
+                                        &cmd,
+                                        true,
+                                        !keep_alive,
                                     )
                                     .await;
-                                crate::pipeline::execute_voice_command(
-                                    &ctx,
-                                    &cmd,
-                                    true,
-                                )
-                                .await;
+                                if keep_alive
+                                    && should_continue
+                                    && !crate::pipeline::should_end_session_after_command(&cmd)
+                                {
+                                    crate::pipeline::run_followup_session(
+                                        &ctx,
+                                        silero_vad.as_mut(),
+                                        None,
+                                    )
+                                    .await;
+                                }
+                                crate::pipeline::finalize_audio_and_power(&ctx, audio_focus).await;
                             }
-                            tokio::time::sleep(tokio::time::Duration::from_millis(800)).await;
+                            if !ctx.state_manager.has_manual_trigger()
+                                && !ctx.state_manager.has_enroll_trigger()
+                            {
+                                tokio::time::sleep(tokio::time::Duration::from_millis(450)).await;
+                            }
                         }
                     }
                 }
             }
         }
     }
+}
+
+/// Quy trình đăng ký giọng nói chủ nhân qua 5 lần gọi "Alexa".
+pub async fn run_enrollment_session(
+    ctx: &AppContext,
+    mut wake_engine: Option<&mut UnifiedWakeWordEngine>,
+    mut silero_vad: Option<&mut SileroVad>,
+) {
+    let model_ready = ctx.owner_voice.lock().unwrap().is_model_available();
+    if !model_ready {
+        eprintln!("⚠️ [Enroll]: Chưa có mô hình ONNX Speaker ID (models/speaker/campplus_sv_zh_en_16k.onnx).");
+        ctx.state_manager
+            .set_state_full(
+                AssistantState::Speaking,
+                Some("Thiếu mô hình nhận diện giọng nói ONNX.".to_string()),
+                None,
+            )
+            .await;
+        tokio::time::sleep(tokio::time::Duration::from_millis(1800)).await;
+        ctx.state_manager.set_state(AssistantState::Idle, None).await;
+        return;
+    }
+
+    let Some(engine) = wake_engine.as_deref_mut() else {
+        eprintln!("⚠️ [Enroll]: Cần bật openWakeWord ONNX để thu 5 lần gọi 'Alexa'.");
+        ctx.state_manager
+            .set_state_full(
+                AssistantState::Speaking,
+                Some("Chưa nạp bộ nhận diện từ khóa Alexa ONNX.".to_string()),
+                None,
+            )
+            .await;
+        tokio::time::sleep(tokio::time::Duration::from_millis(1800)).await;
+        ctx.state_manager.set_state(AssistantState::Idle, None).await;
+        return;
+    };
+
+    let _audio_focus = voice_ai::tools::system::AssistantAudioFocusGuard::acquire(true);
+    let total = ENROLL_REQUIRED_SHOTS as u8;
+
+    ctx.state_manager
+        .set_enroll_state(
+            1,
+            total,
+            "Đăng ký giọng chủ nhân (1/5)",
+            "Hãy gọi 'Alexa' 5 lần để hệ thống ghi nhớ giọng của bạn",
+        )
+        .await;
+
+    if ctx.tts.is_available() {
+        let tts_bg = ctx.tts.clone();
+        let mgr_bg = ctx.state_manager.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            tts_bg.speak(
+                "Hãy gọi Alexa năm lần theo từng bước để tôi ghi nhớ giọng của bạn.",
+                Some(&mgr_bg),
+            );
+        })
+        .await;
+    }
+
+    if ctx.state_manager.is_interrupted() {
+        ctx.state_manager.reset_interrupt();
+        ctx.state_manager.set_state(AssistantState::Idle, None).await;
+        return;
+    }
+
+    engine.reset();
+    if let Some(vad) = silero_vad.as_deref_mut() {
+        vad.reset();
+    }
+    tokio::time::sleep(tokio::time::Duration::from_millis(180)).await;
+    ctx.recorder.flush();
+    play_chime(ChimeType::Wake);
+    tokio::time::sleep(tokio::time::Duration::from_millis(150)).await;
+    ctx.recorder.flush();
+
+    let mut collected: Vec<Vec<f32>> = Vec::with_capacity(ENROLL_REQUIRED_SHOTS);
+    let mut ring: VecDeque<([f32; SileroVad::CHUNK_SAMPLES], f32)> = VecDeque::with_capacity(64);
+    let mut last_progress = Instant::now();
+    let max_idle_per_shot = std::time::Duration::from_secs(25);
+
+    ctx.state_manager
+        .set_enroll_state(
+            1,
+            total,
+            "Gọi 'Alexa' lần 1/5",
+            "Nói tự nhiên ở khoảng cách ngồi bình thường",
+        )
+        .await;
+
+    while collected.len() < ENROLL_REQUIRED_SHOTS {
+        if ctx.state_manager.is_interrupted() {
+            println!("🛑 [Enroll]: Người dùng đã hủy quá trình đăng ký giọng nói.");
+            ctx.state_manager.reset_interrupt();
+            ctx.state_manager.set_state(AssistantState::Idle, None).await;
+            return;
+        }
+        let _ = ctx.state_manager.take_manual_trigger();
+
+        if last_progress.elapsed() >= max_idle_per_shot {
+            println!("⌛ [Enroll]: Hết thời gian chờ gọi 'Alexa', tự động thoát chế độ đăng ký.");
+            if ctx.tts.is_available() {
+                let tts_bg = ctx.tts.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    tts_bg.speak("Đã hết thời gian chờ, hủy đăng ký giọng nói.", None);
+                })
+                .await;
+            }
+            ctx.state_manager.set_state(AssistantState::Idle, None).await;
+            return;
+        }
+
+        let mut frame_512 = [0.0f32; SileroVad::CHUNK_SAMPLES];
+        match ctx.recorder.read_frame_f32(&mut frame_512, Some(&ctx.state_manager)) {
+            Ok(true) => {
+                let vad_prob = silero_vad
+                    .as_deref_mut()
+                    .and_then(|v| v.process_chunk(&frame_512).ok())
+                    .unwrap_or(1.0);
+                if ring.len() >= 60 {
+                    ring.pop_front();
+                }
+                ring.push_back((frame_512, vad_prob));
+
+                if let Ok(res) = engine.process_frame_512(&frame_512, vad_prob, false) {
+                    if let Some(hit) = res.detected {
+                        if hit.wake_word != WakeWordType::Alexa {
+                            continue;
+                        }
+                        let step_idx = collected.len() + 1;
+                        let clip = extract_active_speech_from_frames(ring.make_contiguous());
+
+                        match evaluate_sample_quality(&clip) {
+                            Ok((rms, dur)) => {
+                                let emb_res = {
+                                    let mut owner_mgr = ctx.owner_voice.lock().unwrap();
+                                    owner_mgr.extract_embedding(&clip)
+                                };
+                                match emb_res {
+                                    Ok(emb) => {
+                                        let consistent = if collected.is_empty() {
+                                            true
+                                        } else {
+                                            let dim = emb.len();
+                                            let mut mean = vec![0.0f32; dim];
+                                            for prev in &collected {
+                                                for (m, &x) in mean.iter_mut().zip(prev.iter()) {
+                                                    *m += x;
+                                                }
+                                            }
+                                            l2_normalize(&mut mean);
+                                            let sim = cosine_similarity(&emb, &mean);
+                                            println!(
+                                                "🎙️ [Enroll {}/{}]: Độ đồng nhất với mẫu trước = {:.3}",
+                                                step_idx, ENROLL_REQUIRED_SHOTS, sim
+                                            );
+                                            sim >= 0.36
+                                        };
+
+                                        if !consistent {
+                                            play_chime(ChimeType::Error);
+                                            ctx.state_manager
+                                                .set_enroll_state(
+                                                    step_idx as u8,
+                                                    total,
+                                                    &format!("Gọi lại 'Alexa' ({}/5)", step_idx),
+                                                    "Mẫu vừa rồi chưa khớp giọng trước đó — vui lòng gọi lại",
+                                                )
+                                                .await;
+                                        } else {
+                                            collected.push(emb);
+                                            last_progress = Instant::now();
+                                            println!(
+                                                "✅ [Enroll {}/{}]: Thu mẫu 'Alexa' đạt chuẩn ({:.2}s, RMS={:.3}).",
+                                                collected.len(),
+                                                ENROLL_REQUIRED_SHOTS,
+                                                dur,
+                                                rms
+                                            );
+                                            play_chime(ChimeType::Success);
+
+                                            if collected.len() < ENROLL_REQUIRED_SHOTS {
+                                                let next = collected.len() + 1;
+                                                ctx.state_manager
+                                                    .set_enroll_state(
+                                                        next as u8,
+                                                        total,
+                                                        &format!("Gọi 'Alexa' lần {}/5", next),
+                                                        &format!("Đã lưu mẫu {}/5 — mời bạn gọi tiếp!", collected.len()),
+                                                    )
+                                                    .await;
+                                            }
+                                        }
+                                    }
+                                    Err(err) => {
+                                        play_chime(ChimeType::Error);
+                                        ctx.state_manager
+                                            .set_enroll_state(
+                                                step_idx as u8,
+                                                total,
+                                                &format!("Gọi lại 'Alexa' ({}/5)", step_idx),
+                                                &err,
+                                            )
+                                            .await;
+                                    }
+                                }
+                            }
+                            Err(reason) => {
+                                play_chime(ChimeType::Error);
+                                ctx.state_manager
+                                    .set_enroll_state(
+                                        step_idx as u8,
+                                        total,
+                                        &format!("Gọi lại 'Alexa' ({}/5)", step_idx),
+                                        &reason,
+                                    )
+                                    .await;
+                            }
+                        }
+
+                        ring.clear();
+                        engine.reset();
+                        if let Some(vad) = silero_vad.as_deref_mut() {
+                            vad.reset();
+                        }
+                        tokio::time::sleep(tokio::time::Duration::from_millis(380)).await;
+                        engine.cancel_cooldown();
+                        ctx.recorder.flush();
+                    }
+                }
+            }
+            Ok(false) => {
+                if ctx.state_manager.is_interrupted() {
+                    ctx.state_manager.reset_interrupt();
+                    ctx.state_manager.set_state(AssistantState::Idle, None).await;
+                    return;
+                }
+            }
+            Err(e) => {
+                eprintln!("⚠️ [Enroll] Lỗi thu âm: {}", e);
+                tokio::time::sleep(tokio::time::Duration::from_millis(250)).await;
+            }
+        }
+    }
+
+    let save_res = {
+        let mut owner_mgr = ctx.owner_voice.lock().unwrap();
+        owner_mgr.enroll_embeddings(collected)
+    };
+    match save_res {
+        Ok(prof) => {
+            ctx.state_manager.set_owner_enrolled(true);
+            println!(
+                "🔐 [Enroll]: Hoàn tất 5/5 mẫu! Đã lưu hồ sơ giọng chủ nhân (ngưỡng={:.2}).",
+                prof.verify_threshold
+            );
+            let done_msg = "Đã lưu xong giọng chủ nhân (5/5).";
+            ctx.state_manager
+                .set_state_full(AssistantState::Speaking, Some(done_msg.to_string()), None)
+                .await;
+            if ctx.tts.is_available() {
+                let tts_bg = ctx.tts.clone();
+                let mgr_bg = ctx.state_manager.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    tts_bg.speak(
+                        "Đã đăng ký thành công giọng nói chủ nhân qua năm lần gọi Alexa.",
+                        Some(&mgr_bg),
+                    );
+                })
+                .await;
+            }
+        }
+        Err(e) => {
+            eprintln!("❌ [Enroll]: Lưu hồ sơ thất bại: {}", e);
+            ctx.state_manager
+                .set_state_full(AssistantState::Speaking, Some(e), None)
+                .await;
+            tokio::time::sleep(tokio::time::Duration::from_millis(1600)).await;
+        }
+    }
+
+    ctx.state_manager.set_state(AssistantState::Idle, None).await;
 }

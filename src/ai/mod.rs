@@ -9,4 +9,4 @@ pub use ollama::{
 pub use router::{
     filter_thinking_content, ChatOptions, ModelDetails, ModelRouter, ModelTagInfo, TaskRole,
 };
-pub use tools::{assistant_tool_definitions, execute_tool_call};
+pub use tools::{assistant_tool_definitions, contextual_tool_definitions, execute_tool_call};

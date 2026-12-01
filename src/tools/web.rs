@@ -51,6 +51,7 @@ pub fn needs_proactive_web_search(prompt: &str) -> bool {
     let local_coding_markers = [
         "viết code", "viết hàm", "viết script", "sửa lỗi code", "debug", "refactor",
         "mở ứng dụng", "mở app", "tắt wifi", "tắt bluetooth",
+        "file", "tệp", "tập tin", "thư mục", "đổi tên", "xóa ", "sửa file", "tạo file",
     ];
     if local_coding_markers.iter().any(|&m| low.contains(m)) {
         return false;

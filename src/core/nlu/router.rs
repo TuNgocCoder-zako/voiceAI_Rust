@@ -1,10 +1,19 @@
+use crate::audio::{
+    owner_profile_status_summary, request_voice_enrollment, reset_saved_owner_profile,
+};
 use crate::config::Config;
 use crate::core::memory::MemoryManager;
 use crate::core::nlu::fuzzy::fuzzy_match_canonical_action;
 use crate::core::nlu::normalize::{clean_user_input, MULTI_SPACE_RE};
 use crate::core::nlu::patterns::*;
+use crate::speech::{
+    adjust_voice_speed, list_available_voices_summary, set_voice_by_query, set_voice_speed,
+};
 use crate::tools::apps::*;
 use crate::tools::dev::*;
+use crate::tools::files::{
+    cancel_pending_delete, confirm_pending_delete, handle_fast_file_command, has_pending_delete,
+};
 use crate::tools::system::*;
 use crate::tools::timer::TimerManager;
 use crate::tools::web::*;
@@ -71,6 +80,62 @@ fn fast_path_nlu_internal(
         );
     }
 
+    // 0.6. Duyệt hoặc hủy danh sách xóa tệp đang chờ (ưu tiên tối đa)
+    if !dry_run && has_pending_delete() {
+        let is_confirm = !t.chars().any(|c| c.is_ascii_digit())
+            && [
+                "duyệt xóa",
+                "xác nhận xóa",
+                "đồng ý xóa",
+                "ok xóa",
+                "ok xóa đi",
+                "xóa đi",
+                "duyệt",
+                "xác nhận",
+                "đồng ý",
+            ]
+            .iter()
+            .any(|&p| t == p || t.starts_with(&format!("{} ", p)));
+        if is_confirm {
+            return (true, confirm_pending_delete(None));
+        }
+
+        let is_cancel = [
+            "hủy xóa",
+            "hủy bỏ xóa",
+            "không xóa",
+            "không xóa nữa",
+            "đừng xóa",
+            "thôi không xóa",
+            "hủy danh sách xóa",
+        ]
+        .iter()
+        .any(|&p| t == p || t.starts_with(&format!("{} ", p)));
+        if is_cancel {
+            return (true, cancel_pending_delete());
+        }
+    }
+
+    // 0.64. Hồ sơ giọng nói chủ nhân (đăng ký 5 lần Alexa / xóa / kiểm tra trạng thái)
+    if let Some(reply) = handle_owner_voice_command(&t, dry_run) {
+        return (true, reply);
+    }
+
+    // 0.65. Xử lý xác định lệnh Tìm/Hiển thị/Đổi tên/Yêu cầu Xóa tệp & thư mục trong Home (< 50ms)
+    if let Some(reply) = handle_fast_file_command(&t, dry_run) {
+        return (true, reply);
+    }
+
+    // 0.68. Xử lý đổi giọng đọc (Nam/Nữ/Vùng miền) và tăng/giảm tốc độ đọc (< 1ms, không qua LLM)
+    if let Some(reply) = handle_fast_voice_command(&t, dry_run) {
+        return (true, reply);
+    }
+
+    // 0.7. Chặn regex Fast-Path cướp nhầm các câu lệnh tệp phức tạp còn lại (để về Deep-Path LLM tool calling)
+    if is_file_operation_intent(&t) {
+        return (false, String::new());
+    }
+
     // 1. Time & Date
     if TIME_RE.is_match(&t) {
         return (true, get_vietnamese_time());
@@ -110,36 +175,105 @@ fn fast_path_nlu_internal(
     }
 
     // 3. Volume
+    if VOLUME_MAX_RE.is_match(&t) {
+        if !dry_run {
+            let _ = set_system_volume(100);
+        }
+        return (true, "Đã đặt âm lượng ở mức tối đa 100 phần trăm.".to_string());
+    }
+    if VOLUME_MIN_RE.is_match(&t) {
+        if !dry_run {
+            let _ = set_system_volume(0);
+        }
+        return (true, "Đã đặt âm lượng ở mức tối thiểu 0 phần trăm.".to_string());
+    }
+    if VOLUME_INFO_RE.is_match(&t) {
+        if dry_run {
+            return (true, "Âm lượng hiện tại đang ở mức 70 phần trăm.".to_string());
+        }
+        return (true, format_system_volume_status());
+    }
     if let Some(caps) = VOLUME_PCT_RE.captures(&t) {
-        if !t.contains("tăng") && !t.contains("giảm") {
-            if let Some(m) = caps.get(1) {
-                if let Ok(pct) = m.as_str().parse::<u32>() {
-                    let clamped = pct.min(100);
+        if let Some(m) = caps.get(1) {
+            if let Ok(pct) = m.as_str().parse::<u32>() {
+                let clamped = pct.min(100);
+                let has_abs_prep = t.contains("lên")
+                    || t.contains("xuống")
+                    || t.contains("mức")
+                    || t.contains("về")
+                    || t.contains("tới")
+                    || t.contains("đến");
+                let is_relative_up = t.contains("tăng") && !has_abs_prep;
+                let is_relative_down = t.contains("giảm") && !has_abs_prep;
+
+                if is_relative_up {
                     if !dry_run {
-                        set_system_volume(clamped);
+                        if !adjust_system_volume(&format!("{}%+", clamped)) {
+                            return (true, "Không thể điều chỉnh âm lượng hệ thống lúc này.".to_string());
+                        }
+                        if let Some((cur, _)) = get_system_volume_status() {
+                            return (
+                                true,
+                                format!("Đã tăng âm lượng thêm {} phần trăm, hiện tại ở mức {} phần trăm.", clamped, cur),
+                            );
+                        }
+                    }
+                    return (true, format!("Đã tăng âm lượng thêm {} phần trăm.", clamped));
+                } else if is_relative_down {
+                    if !dry_run {
+                        if !adjust_system_volume(&format!("{}%-", clamped)) {
+                            return (true, "Không thể điều chỉnh âm lượng hệ thống lúc này.".to_string());
+                        }
+                        if let Some((cur, _)) = get_system_volume_status() {
+                            return (
+                                true,
+                                format!("Đã giảm âm lượng đi {} phần trăm, hiện tại ở mức {} phần trăm.", clamped, cur),
+                            );
+                        }
+                    }
+                    return (true, format!("Đã giảm âm lượng đi {} phần trăm.", clamped));
+                } else {
+                    if !dry_run && !set_system_volume(clamped) {
+                        return (true, "Không thể đặt âm lượng hệ thống lúc này.".to_string());
                     }
                     return (true, format!("Đã đặt âm lượng ở mức {} phần trăm.", clamped));
                 }
             }
         }
     }
+    if VOLUME_UNMUTE_RE.is_match(&t) {
+        if !dry_run {
+            let _ = set_system_mute(false);
+        }
+        return (true, "Đã bật lại âm thanh cho bạn.".to_string());
+    }
+    if VOLUME_MUTE_RE.is_match(&t) {
+        if !dry_run {
+            let _ = set_system_mute(true);
+        }
+        return (true, "Đã tắt tiếng hệ thống.".to_string());
+    }
     if !t.contains("cửa sổ") && !t.contains("màn hình") && VOLUME_UP_RE.is_match(&t) {
         if !dry_run {
-            adjust_system_volume("+10%");
+            if !adjust_system_volume("10%+") {
+                return (true, "Không thể tăng âm lượng hệ thống lúc này.".to_string());
+            }
+            if let Some((cur, _)) = get_system_volume_status() {
+                return (true, format!("Đã tăng âm lượng lên mức {} phần trăm.", cur));
+            }
         }
         return (true, "Đã tăng âm lượng lên rồi nhé.".to_string());
     }
     if !t.contains("cửa sổ") && !t.contains("màn hình") && VOLUME_DOWN_RE.is_match(&t) {
         if !dry_run {
-            adjust_system_volume("-10%");
+            if !adjust_system_volume("10%-") {
+                return (true, "Không thể giảm âm lượng hệ thống lúc này.".to_string());
+            }
+            if let Some((cur, _)) = get_system_volume_status() {
+                return (true, format!("Đã giảm âm lượng xuống mức {} phần trăm.", cur));
+            }
         }
         return (true, "Đã giảm âm lượng cho bạn.".to_string());
-    }
-    if VOLUME_MUTE_RE.is_match(&t) {
-        if !dry_run {
-            toggle_system_mute();
-        }
-        return (true, "Đã chuyển đổi trạng thái âm thanh.".to_string());
     }
 
     // 4. Media
@@ -240,7 +374,16 @@ fn fast_path_nlu_internal(
         return (true, "Không thể chỉnh độ sáng màn hình trên thiết bị này.".to_string());
     }
 
-    // 6. Lock screen & Screenshot
+    // 6. Sleep (Lock + Suspend), Lock screen & Screenshot
+    if SLEEP_PC_RE.is_match(&t) {
+        if !dry_run {
+            request_lock_and_sleep();
+        }
+        return (
+            true,
+            "Đang khóa màn hình và đưa máy về chế độ ngủ cho bạn nhé.".to_string(),
+        );
+    }
     if LOCK_SCREEN_RE.is_match(&t) {
         if !dry_run {
             lock_screen();
@@ -631,6 +774,36 @@ fn fast_path_nlu_internal(
     (false, String::new())
 }
 
+fn is_file_operation_intent(t: &str) -> bool {
+    if t.contains("google")
+        || t.contains("youtube")
+        || t.contains("quản lý tệp")
+        || t.contains("hẹn giờ")
+        || t.contains("báo thức")
+        || t.contains("đếm ngược")
+        || t.contains("cổng")
+        || t.contains("port")
+        || t.contains("ghi chú")
+    {
+        return false;
+    }
+    if matches!(t, "mở tệp" | "mở files" | "tệp") {
+        return false;
+    }
+    let file_nouns = [
+        "file", "tệp", "tập tin", "thư mục", "folder", "home/", "~/", ".txt", ".md", ".pdf",
+        ".doc", ".docx", ".php", ".sql", ".rs", ".json", ".yaml", ".toml", ".py", ".bak",
+    ];
+    if file_nouns.iter().any(|&n| t.contains(n)) {
+        return true;
+    }
+    t.contains("đổi tên")
+        || ((t.contains("tài liệu") || t.starts_with("xóa ") || t.starts_with("xoá "))
+            && ["tìm", "tạo", "sửa", "xóa", "xoá", "đọc", "đổi tên", "mở", "kiểm tra", "home"]
+                .iter()
+                .any(|&v| t.contains(v)))
+}
+
 fn parse_simple_math(text: &str) -> Option<String> {
     let t = text.trim();
     let caps = SIMPLE_MATH_RE.captures(t)?;
@@ -656,6 +829,298 @@ fn parse_simple_math(text: &str) -> Option<String> {
     } else {
         Some(format!("Kết quả của phép tính là {:.2}.", res))
     }
+}
+
+fn handle_fast_voice_command(t: &str, dry_run: bool) -> Option<String> {
+    if [
+        "âm lượng",
+        "độ sáng",
+        "quạt",
+        "file",
+        "tệp",
+        "tập tin",
+        "thư mục",
+        "tài liệu",
+        "home/",
+        "~/",
+    ]
+    .iter()
+    .any(|&kw| t.contains(kw))
+    {
+        return None;
+    }
+
+    let is_voice_list_query = [
+        "danh sách giọng",
+        "các giọng đọc",
+        "các giọng nói",
+        "có những giọng nào",
+        "có mấy giọng",
+        "đang dùng giọng nào",
+        "đang dùng giọng gì",
+        "đang nói giọng nào",
+        "đang nói giọng gì",
+        "giọng hiện tại",
+        "kiểm tra giọng",
+    ]
+    .iter()
+    .any(|&kw| t.contains(kw));
+    if is_voice_list_query {
+        return Some(if dry_run {
+            "Hiện đang dùng giọng Ngọc Lan (Nữ, tốc độ 1.15 lần).".to_string()
+        } else {
+            list_available_voices_summary()
+        });
+    }
+
+    let has_speech_subject = t.contains("đọc") || t.contains("nói") || t.contains("giọng");
+    if has_speech_subject {
+        let is_speed_reset = (t.contains("tốc độ")
+            && (t.contains("mặc định") || t.contains("bình thường") || t.contains("khôi phục")))
+            || ((t.contains("đọc bình thường") || t.contains("nói bình thường"))
+                && !t.contains("giọng"));
+        if is_speed_reset {
+            return Some(if dry_run {
+                "Đã đặt tốc độ đọc về mức mặc định 1.15 lần.".to_string()
+            } else {
+                set_voice_speed(1.15)
+            });
+        }
+
+        let is_speed_up = t.contains("nhanh hơn")
+            || t.contains("nhanh lên")
+            || t.contains("nhanh chút")
+            || (t.contains("tăng tốc độ") && !t.contains("mạng"));
+        if is_speed_up {
+            return Some(if dry_run {
+                "Đã tăng tốc độ đọc lên mức 1.30 lần.".to_string()
+            } else {
+                adjust_voice_speed(0.15)
+            });
+        }
+
+        let is_speed_down = t.contains("chậm lại")
+            || t.contains("chậm hơn")
+            || t.contains("chậm xuống")
+            || t.contains("chậm chút")
+            || t.contains("giảm tốc độ");
+        if is_speed_down {
+            return Some(if dry_run {
+                "Đã giảm tốc độ đọc xuống mức 1.00 lần.".to_string()
+            } else {
+                adjust_voice_speed(-0.15)
+            });
+        }
+    }
+
+    if !t.contains("giọng")
+        || [
+            "là gì",
+            "tại sao",
+            "như thế nào",
+            "thế nào",
+            "giải thích",
+            "tìm hiểu",
+            "dịch ",
+        ]
+        .iter()
+        .any(|&kw| t.contains(kw))
+    {
+        return None;
+    }
+
+    let explicit_switch = [
+        "đổi giọng",
+        "thay đổi giọng",
+        "chuyển giọng",
+        "đổi sang giọng",
+        "chuyển sang giọng",
+        "đổi về giọng",
+        "về giọng",
+        "sang giọng",
+        "nói bằng giọng",
+        "nói giọng",
+        "đọc bằng giọng",
+        "đọc giọng",
+        "dùng giọng",
+        "chọn giọng",
+        "đặt giọng",
+        "bật giọng",
+    ]
+    .iter()
+    .any(|&kw| t.contains(kw));
+
+    let short_named_voice = t.split_whitespace().count() <= 7
+        && [
+            "giọng nam",
+            "giọng nữ",
+            "miền nam",
+            "nam bộ",
+            "ngọc lan",
+            "minh anh",
+            "quang huy",
+            "thu hà",
+            "thu ha",
+            "yến nhi",
+            "yen nhi",
+            "thanh niên",
+            "phổ thông",
+            "giọng cũ",
+            "giọng mặc định",
+            "giọng khác",
+        ]
+        .iter()
+        .any(|&kw| t.contains(kw));
+
+    if explicit_switch || short_named_voice {
+        let query = if (t.contains("sang nam") || t.contains("thành nam") || t.contains("về nam"))
+            && !t.contains("miền nam")
+            && !t.contains("nam bộ")
+        {
+            "giọng nam"
+        } else if t.contains("sang nữ") || t.contains("thành nữ") || t.contains("về nữ") {
+            "giọng nữ"
+        } else {
+            t
+        };
+
+        return Some(if dry_run {
+            format!("Đã chuyển đổi giọng đọc theo yêu cầu '{}'.", query)
+        } else {
+            set_voice_by_query(query).unwrap_or_else(|e| e)
+        });
+    }
+
+    None
+}
+
+/// Kiểm tra nhanh các thao tác nhạy cảm bằng giọng nói cần xác thực chủ nhân tầng 2
+/// (xóa tệp, khóa màn hình, ngủ/tắt máy, xóa hoặc ghi đè hồ sơ giọng nói).
+pub fn is_sensitive_voice_command(user_text: &str) -> bool {
+    let cleaned = clean_user_input(user_text);
+    let norm: String = cleaned.nfkc().collect();
+    let t = MULTI_SPACE_RE
+        .replace_all(norm.to_lowercase().trim().trim_end_matches(['.', '!', '?']), " ")
+        .to_string();
+
+    if t.is_empty() {
+        return false;
+    }
+
+    if SLEEP_PC_RE.is_match(&t) || LOCK_SCREEN_RE.is_match(&t) {
+        return true;
+    }
+
+    if has_pending_delete()
+        && [
+            "duyệt xóa",
+            "xác nhận xóa",
+            "đồng ý xóa",
+            "ok xóa",
+            "ok xóa đi",
+            "xóa đi",
+            "duyệt",
+            "xác nhận",
+            "đồng ý",
+        ]
+        .iter()
+        .any(|&p| t == p || t.starts_with(&format!("{} ", p)))
+    {
+        return true;
+    }
+
+    let is_delete_phrase = (t.contains("xóa ") || t.contains("xoá "))
+        && !t.contains("là gì")
+        && !t.contains("làm sao");
+    if is_delete_phrase {
+        return true;
+    }
+
+    [
+        "xóa hồ sơ giọng",
+        "xoá hồ sơ giọng",
+        "xóa giọng chủ nhân",
+        "hủy hồ sơ giọng",
+        "tắt nhận diện giọng",
+        "đặt lại hồ sơ giọng",
+        "đăng ký lại giọng",
+        "đăng ký giọng",
+        "học giọng",
+    ]
+    .iter()
+    .any(|&kw| t.contains(kw))
+}
+
+fn handle_owner_voice_command(t: &str, dry_run: bool) -> Option<String> {
+    let is_question = ["là gì", "tại sao", "như thế nào", "thế nào", "cách nào"]
+        .iter()
+        .any(|&q| t.contains(q));
+    if is_question {
+        return None;
+    }
+
+    if [
+        "kiểm tra hồ sơ giọng",
+        "trạng thái giọng chủ nhân",
+        "trạng thái hồ sơ giọng",
+        "đã đăng ký giọng chưa",
+        "hồ sơ giọng chủ nhân",
+    ]
+    .iter()
+    .any(|&kw| t.contains(kw))
+    {
+        return Some(if dry_run {
+            "Đang kiểm tra trạng thái hồ sơ giọng chủ nhân.".to_string()
+        } else {
+            owner_profile_status_summary()
+        });
+    }
+
+    if [
+        "xóa hồ sơ giọng",
+        "xoá hồ sơ giọng",
+        "xóa giọng chủ nhân",
+        "xoá giọng chủ nhân",
+        "hủy hồ sơ giọng",
+        "đặt lại hồ sơ giọng",
+        "tắt nhận diện giọng",
+        "tắt phân biệt giọng",
+    ]
+    .iter()
+    .any(|&kw| t.contains(kw))
+    {
+        if dry_run {
+            return Some("Đã xóa hồ sơ giọng chủ nhân.".to_string());
+        }
+        return Some(match reset_saved_owner_profile() {
+            Ok(true) => "Đã xóa hồ sơ giọng chủ nhân. Trợ lý sẽ lắng nghe bình thường cho tới khi bạn đăng ký lại.".to_string(),
+            Ok(false) => "Hiện chưa có hồ sơ giọng chủ nhân nào được lưu để xóa.".to_string(),
+            Err(e) => e,
+        });
+    }
+
+    if [
+        "đăng ký lại giọng",
+        "đăng ký giọng chủ nhân",
+        "đăng ký giọng nói",
+        "đăng ký giọng",
+        "học giọng chủ nhân",
+        "học giọng nói",
+        "cài đặt giọng chủ nhân",
+        "ghi nhớ giọng nói",
+    ]
+    .iter()
+    .any(|&kw| t.contains(kw))
+    {
+        if !dry_run {
+            request_voice_enrollment();
+        }
+        return Some(
+            "Chuẩn bị bắt đầu quy trình đăng ký giọng chủ nhân qua 5 lần gọi Alexa nhé.".to_string(),
+        );
+    }
+
+    None
 }
 
 #[cfg(test)]
@@ -807,5 +1272,143 @@ mod tests {
         let (gg_handled, gg_rep) = fast_path_nlu("tìm giá vàng trên google", &app_index, true);
         assert!(gg_handled);
         assert!(gg_rep.contains("Google"));
+
+        // 7. Các lệnh tìm/hiển thị/đổi tên/yêu cầu xóa trực tiếp xử lý tức thì ở Fast-Path File,
+        // còn các câu lệnh phức tạp/tạo/sửa/tóm tắt tệp phải nhường về Deep-Path LLM tool calling
+        for fast_file_cmd in [
+            "tìm file báo cáo",
+            "show file Home Demo",
+            "số file demo",
+            "đổi tên file nhap thành nhap_v2",
+            "xóa file home/demo",
+            "xóa home/demo",
+            "xóa file test_cu.txt",
+        ] {
+            let (handled, rep) = fast_path_nlu(fast_file_cmd, &app_index, true);
+            assert!(
+                handled && !rep.to_lowercase().contains("google"),
+                "Fast file command '{}' should be handled deterministically without Google fallback (got handled={}, rep='{}')",
+                fast_file_cmd, handled, rep
+            );
+        }
+
+        for llm_file_cmd in [
+            "tìm tài liệu CV rồi đọc nội dung",
+            "tạo file ghi_chu.txt",
+            "sửa file bao_cao.md",
+            "tìm hiểu về giọng nói là gì",
+        ] {
+            let (handled, _) = fast_path_nlu(llm_file_cmd, &app_index, true);
+            assert!(
+                !handled,
+                "Complex file command '{}' should pass to LLM tools, not Fast-Path",
+                llm_file_cmd
+            );
+        }
+
+        for voice_cmd in [
+            "đổi sang giọng nam",
+            "đổi giọng sang nam",
+            "đổi giọng yến nhi",
+            "đọc nhanh hơn",
+            "đọc chậm lại",
+            "tốc độ đọc mặc định",
+            "danh sách giọng nói",
+        ] {
+            let (handled, reply) = fast_path_nlu(voice_cmd, &app_index, true);
+            assert!(
+                handled && !reply.is_empty(),
+                "Voice command '{}' should be handled on Fast-Path, got: {}",
+                voice_cmd,
+                reply
+            );
+        }
+
+        for volume_cmd in [
+            "tăng max âm lượng",
+            "tăng mát âm lượng",
+            "giảm min âm lượng",
+            "âm lượng hiện tại bao nhiêu",
+            "đặt âm lượng 50%",
+            "tăng âm lượng lên 80%",
+            "giảm âm lượng 15%",
+            "tăng volume",
+            "tắt tiếng đi",
+            "bật tiếng",
+        ] {
+            let (handled, reply) = fast_path_nlu(volume_cmd, &app_index, true);
+            assert!(
+                handled && !reply.is_empty(),
+                "Volume command '{}' should be handled on Fast-Path, got: {}",
+                volume_cmd,
+                reply
+            );
+        }
+
+        for sleep_cmd in [
+            "tắt máy",
+            "tắt máy tính đi",
+            "tat may",
+            "tắt laptop giúp tôi nhé",
+            "cho máy ngủ",
+            "đưa máy về chế độ ngủ",
+            "lock sleep",
+            "lock(sleep)",
+            "khóa và ngủ",
+            "sleep máy tính",
+        ] {
+            let (handled, reply) = fast_path_nlu(sleep_cmd, &app_index, true);
+            assert!(
+                handled && reply.contains("chế độ ngủ"),
+                "Sleep command '{}' should route to lock+sleep, got handled={}, reply='{}'",
+                sleep_cmd,
+                handled,
+                reply
+            );
+        }
+
+        // Khóa màn hình thuần túy vẫn chỉ khóa màn hình, không tắt ngủ máy
+        let (lock_ok, lock_rep) = fast_path_nlu("khóa màn hình đi", &app_index, true);
+        assert!(lock_ok && lock_rep.contains("khóa màn hình") && !lock_rep.contains("chế độ ngủ"));
+
+        // Các câu nói/hỏi không phải lệnh tắt máy tuyệt đối không được sleep nhầm
+        for non_sleep in [
+            "tắt máy lạnh đi",
+            "tôi buồn ngủ quá",
+            "chế độ ngủ trên linux là gì",
+            "làm sao để tắt máy tính",
+        ] {
+            let (handled, reply) = fast_path_nlu(non_sleep, &app_index, true);
+            assert!(
+                !handled || !reply.contains("chế độ ngủ"),
+                "Non-sleep phrase '{}' must NOT trigger sleep! got: {}",
+                non_sleep,
+                reply
+            );
+        }
+
+        for (cmd, expected_substr) in [
+            ("đăng ký giọng nói", "5 lần gọi Alexa"),
+            ("đăng ký lại giọng nói", "5 lần gọi Alexa"),
+            ("dang ky giong chu nhan", "5 lần gọi Alexa"),
+            ("xóa hồ sơ giọng nói", "hồ sơ giọng"),
+            ("kiểm tra hồ sơ giọng nói", "hồ sơ giọng"),
+        ] {
+            let (handled, reply) = fast_path_nlu(cmd, &app_index, true);
+            assert!(
+                handled && reply.contains(expected_substr),
+                "Owner voice cmd '{}' got handled={}, reply='{}'",
+                cmd,
+                handled,
+                reply
+            );
+        }
+
+        assert!(is_sensitive_voice_command("tắt máy đi"));
+        assert!(is_sensitive_voice_command("khóa màn hình"));
+        assert!(is_sensitive_voice_command("xóa file demo"));
+        assert!(is_sensitive_voice_command("xóa hồ sơ giọng nói"));
+        assert!(!is_sensitive_voice_command("mở youtube"));
+        assert!(!is_sensitive_voice_command("kiểm tra pin"));
     }
 }

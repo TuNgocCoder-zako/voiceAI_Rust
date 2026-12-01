@@ -16,7 +16,7 @@ ShellRoot {
         return home + "/.local/bin/ai-assistant-rs";
     }
 
-    property string currentStatus: "idle"   // "idle", "listening", "thinking", "speaking"
+    property string currentStatus: "idle"   // "idle", "listening", "thinking", "speaking", "enrolling"
     property string previousStatus: "idle"
     property string statusText: ""
     property string subText: ""
@@ -25,6 +25,27 @@ ShellRoot {
     property bool isDeepThinking: false
     property bool userIsTyping: false
     property string toastMessage: ""
+    property int enrollStep: 0
+    property int enrollTotal: 5
+    property bool ownerEnrolled: false
+
+    property bool isLongAnswer: false
+    property string longAnswerText: ""
+    property string queryText: ""
+    property string cardSessionQuery: ""
+    property real lockedCardTierHeight: 0
+    property bool userScrolledUp: false
+    property string lastRawState: ""
+    property bool isCardDismissed: false
+
+    // Bảng màu nhấn dịu nhẹ theo trạng thái
+    readonly property color accentColor: {
+        if (currentStatus === "enrolling") return "#34d399";
+        if (currentStatus === "listening") return "#f472b6";
+        if (currentStatus === "thinking") return "#a78bfa";
+        if (currentStatus === "speaking") return "#38bdf8";
+        return "#6366f1";
+    }
 
     onIsTextModeChanged: {
         if (root.isTextMode) {
@@ -34,14 +55,6 @@ ShellRoot {
             root.userIsTyping = false;
         }
     }
-
-    // Trạng thái hiển thị Response Card khi có câu trả lời dài (XiaoAi style)
-    property bool isLongAnswer: false
-    property string longAnswerText: ""
-    property string queryText: ""
-    property bool isCardDismissed: false
-    property bool isLiked: false
-    property bool isDisliked: false
 
     FileView {
         id: stateFile
@@ -55,20 +68,35 @@ ShellRoot {
     function updateState() {
         let raw = stateFile.text();
         if (!raw || raw.trim().length === 0) return;
+        if (raw === root.lastRawState) return;
+        root.lastRawState = raw;
+
         try {
             let data = JSON.parse(raw);
             let st = data.status || "idle";
 
-            // Watchdog: Nếu status là "speaking" hoặc "thinking" nhưng không có cập nhật mới
-            // trong khoảng thời gian hợp lý (tiến trình dừng đột ngột, crash, hoặc test hoàn tất)
+            // Watchdog chống treo UI nếu tiến trình dừng bất ngờ
             let updated = data.updated_at || 0;
             let nowSec = Date.now() / 1000.0;
             if (updated > 0 && st !== "idle" && st !== "chat") {
                 let textLen = (data.text || "").length;
-                let maxDuration = (st === "thinking") ? 90.0 : Math.max(20.0, Math.min(300.0, textLen / 8.0 + 15.0));
+                let maxDuration = (st === "thinking" || st === "enrolling") ? 120.0 : Math.max(20.0, Math.min(300.0, textLen / 8.0 + 15.0));
                 if (nowSec - updated > maxDuration) {
                     st = "idle";
                 }
+            }
+
+            let nextEnrollStep = data.enroll_step || 0;
+            if (root.enrollStep !== nextEnrollStep) {
+                root.enrollStep = nextEnrollStep;
+            }
+            let nextEnrollTotal = data.enroll_total || 5;
+            if (root.enrollTotal !== nextEnrollTotal) {
+                root.enrollTotal = nextEnrollTotal;
+            }
+            let nextOwnerEnrolled = !!data.owner_enrolled;
+            if (root.ownerEnrolled !== nextOwnerEnrolled) {
+                root.ownerEnrolled = nextOwnerEnrolled;
             }
 
             if (st === "chat") {
@@ -83,48 +111,68 @@ ShellRoot {
 
             let prevStatus = root.currentStatus;
             root.previousStatus = prevStatus;
-            root.currentStatus = st;
-            root.statusText = data.text || "";
-            root.subText = data.subtext || "";
+            if (root.currentStatus !== st) {
+                root.currentStatus = st;
+            }
+
+            let nextSubText = data.subtext || "";
+            if (root.subText !== nextSubText) {
+                root.subText = nextSubText;
+            }
 
             let newQuery = data.query || "";
             if (newQuery && newQuery !== root.queryText) {
                 root.queryText = newQuery;
                 root.isCardDismissed = false;
-                root.isLiked = false;
-                root.isDisliked = false;
+                root.lockedCardTierHeight = 0;
+                root.userScrolledUp = false;
+                textFlickable.contentY = 0;
             }
 
             let isLong = !!data.is_long_text;
-            let answer = data.long_answer || (isLong ? (data.text || "") : "");
-
-            if (isLong && answer.length > 0 && !root.isCardDismissed) {
-                root.isLongAnswer = true;
-                root.longAnswerText = answer;
-                root.isVisible = true;
-            } else if (!isLong) {
-                root.isLongAnswer = false;
-                root.longAnswerText = "";
+            let nextStatusText = data.text || "";
+            if (root.statusText !== nextStatusText) {
+                root.statusText = nextStatusText;
             }
 
-            // Xử lý chuyển đổi trạng thái:
-            if (prevStatus === "speaking" && st !== "speaking") {
-                // KHI AI VỪA TRẢ LỜI XONG:
-                // Nếu người dùng ĐANG ở Text Mode thì giữ nguyên để gõ tiếp;
-                // Nếu đang ở Voice Mode thì TUYỆT ĐỐI KHÔNG tự ép sang Text Mode!
-                hideTimer.stop();
-                if (root.isTextMode) {
-                    autoCollapseTimer.restart();
-                    textInput.forceActiveFocus();
-                } else {
-                    // Ở Voice Mode: Giữ nguyên thẻ câu trả lời để người dùng đọc.
-                    // Nếu st chuyển về idle (hết phiên) mới bắt đầu đếm ngược để đóng
-                    if (st === "idle") {
-                        autoCollapseTimer.restart();
-                    }
+            if (st === "thinking" && newQuery.length > 0) {
+                root.cardSessionQuery = newQuery;
+            } else if (st === "speaking" && newQuery.length > 0 && !isLong && root.cardSessionQuery !== newQuery) {
+                root.cardSessionQuery = "";
+            }
+
+            let isCardContinuation = (st === "speaking" || st === "idle")
+                && root.cardSessionQuery.length > 0
+                && root.cardSessionQuery === root.queryText;
+            let answer = data.long_answer || ((isLong || isCardContinuation) ? (data.text || "") : "");
+
+            if ((isLong || isCardContinuation) && answer.length > 0 && !root.isCardDismissed) {
+                if (!root.isLongAnswer) root.isLongAnswer = true;
+                if (root.longAnswerText !== answer) {
+                    root.longAnswerText = answer;
                 }
+                root.isVisible = true;
+            } else if (
+                !isLong &&
+                !isCardContinuation &&
+                st !== "idle" &&
+                !(st === "listening" && (prevStatus === "speaking" || prevStatus === "listening"))
+            ) {
+                root.isLongAnswer = false;
+                root.longAnswerText = "";
+                root.lockedCardTierHeight = 0;
+            }
+
+            // Chuyển đổi trạng thái đóng / mở mượt mà & tắt gọn khi hết phiên
+            if (st === "enrolling") {
+                root.isTextMode = false;
+                root.userIsTyping = false;
+                root.isCardDismissed = true;
+                root.isLongAnswer = false;
+                autoCollapseTimer.stop();
+                hideTimer.stop();
+                root.isVisible = true;
             } else if (st === "thinking" || st === "speaking") {
-                // Đang suy nghĩ hoặc đang phát âm câu trả lời mới
                 if (!root.userIsTyping && textInput.text.trim().length === 0) {
                     root.isTextMode = false;
                 }
@@ -132,8 +180,6 @@ ShellRoot {
                 hideTimer.stop();
                 root.isVisible = true;
             } else if (st === "listening") {
-                // ĐANG LẮNG NGHE (kể cả lượt 1 hay lượt tiếp theo):
-                // Dừng mọi timer đóng, giữ nguyên thẻ câu trả lời ở trên và thanh voice pill ở dưới!
                 hideTimer.stop();
                 autoCollapseTimer.stop();
                 root.isVisible = true;
@@ -142,67 +188,68 @@ ShellRoot {
                     if (textInput.text.trim().length > 0 || root.userIsTyping || textInput.inputMethodComposing) {
                         autoCollapseTimer.stop();
                         hideTimer.stop();
-                    } else {
-                        if (!autoCollapseTimer.running && !cardHover.hovered && !pillHover.hovered) {
-                            autoCollapseTimer.start();
+                    } else if (!autoCollapseTimer.running && !cardHover.hovered && !pillHover.hovered) {
+                        autoCollapseTimer.interval = 6000;
+                        autoCollapseTimer.restart();
+                    }
+                } else if (prevStatus === "listening") {
+                    // Phiên trò chuyện liên tục vừa kết thúc sau thời gian chờ im lặng:
+                    // Thu gọn ngay lập tức (không giữ lại 2-3s thừa) trừ khi người dùng đang rê chuột đọc thẻ.
+                    hideTimer.stop();
+                    if (cardHover.hovered || pillHover.hovered) {
+                        if (root.isLongAnswer) {
+                            autoCollapseTimer.interval = 2000;
+                            autoCollapseTimer.restart();
                         }
+                    } else if (root.isLongAnswer && !root.isCardDismissed) {
+                        autoCollapseTimer.interval = 1400;
+                        autoCollapseTimer.restart();
+                    } else {
+                        root.closeChat();
                     }
                 } else {
                     if (root.isLongAnswer && !root.isCardDismissed) {
                         if (!autoCollapseTimer.running && !cardHover.hovered && !pillHover.hovered) {
-                            autoCollapseTimer.start();
+                            autoCollapseTimer.interval = 3400;
+                            autoCollapseTimer.restart();
                         }
-                    } else if (!root.isLongAnswer && root.isVisible && !hideTimer.running) {
-                        hideTimer.start();
+                    } else if (root.isVisible && !cardHover.hovered && !pillHover.hovered) {
+                        hideTimer.restart();
                     }
                 }
             }
         } catch (e) {
-            // Ignore parse errors during atomic writes
+            // Bỏ qua lỗi đọc giữa chừng khi ghi nguyên tử
         }
     }
 
     Timer {
         id: pollFallback
-        interval: root.isVisible ? 300 : 1000
+        interval: root.isVisible ? 450 : 1000
         running: true
         repeat: true
-        onTriggered: {
-            stateFile.reload();
-            root.updateState();
-        }
+        onTriggered: stateFile.reload()
     }
 
+    // Đóng nhanh sau khi trợ lý nói xong câu ngắn / lời tạm biệt
     Timer {
         id: hideTimer
-        interval: 2500
+        interval: 420
         repeat: false
         onTriggered: {
             if (root.isTextMode || textInput.text.trim().length > 0 || root.userIsTyping || root.isLongAnswer || cardHover.hovered || pillHover.hovered) {
                 return;
             }
-            root.isVisible = false;
+            root.closeChat();
         }
     }
 
-    function closeChat() {
-        autoCollapseTimer.stop();
-        hideTimer.stop();
-        root.isTextMode = false;
-        root.userIsTyping = false;
-        textInput.text = "";
-        root.dismissCard();
-        root.isVisible = false;
-    }
-
-    // Timer tự động thu gọn/đóng lại sau 5-10s nếu người dùng không tương tác
     Timer {
         id: autoCollapseTimer
-        interval: root.isTextMode ? 10000 : 5000
+        interval: 3400
         repeat: false
         onTriggered: {
-            // Khi AI đang lắng nghe, suy nghĩ hoặc phát âm: TUYỆT ĐỐI KHÔNG thu lại hay đóng thẻ!
-            if (root.currentStatus === "listening" || root.currentStatus === "thinking" || root.currentStatus === "speaking") {
+            if (root.currentStatus === "listening" || root.currentStatus === "thinking" || root.currentStatus === "speaking" || root.currentStatus === "enrolling") {
                 return;
             }
             if (root.isTextMode && (textInput.text.trim().length > 0 || textInput.inputMethodComposing)) {
@@ -217,11 +264,9 @@ ShellRoot {
 
     Timer {
         id: toastTimer
-        interval: 2500
+        interval: 1500
         repeat: false
-        onTriggered: {
-            root.toastMessage = "";
-        }
+        onTriggered: root.toastMessage = ""
     }
 
     function showToast(msg) {
@@ -232,10 +277,27 @@ ShellRoot {
     function dismissCard() {
         root.isCardDismissed = true;
         root.isLongAnswer = false;
+        root.cardSessionQuery = "";
+        root.lockedCardTierHeight = 0;
+        root.userScrolledUp = false;
         autoCollapseTimer.stop();
         if (root.currentStatus === "idle" && !root.isTextMode) {
             hideTimer.restart();
         }
+    }
+
+    function closeChat() {
+        autoCollapseTimer.stop();
+        hideTimer.stop();
+        root.isTextMode = false;
+        root.userIsTyping = false;
+        textInput.text = "";
+        root.isCardDismissed = true;
+        root.isLongAnswer = false;
+        root.cardSessionQuery = "";
+        root.lockedCardTierHeight = 0;
+        root.userScrolledUp = false;
+        root.isVisible = false;
     }
 
     Process {
@@ -254,9 +316,6 @@ ShellRoot {
         id: cmdRunner
         property var commandList: []
         command: commandList
-        onExited: (exitCode) => {
-            console.log("Command finished with exit code:", exitCode);
-        }
     }
 
     function copyToClipboard(text) {
@@ -269,7 +328,7 @@ ShellRoot {
             text
         ];
         cmdRunner.running = true;
-        showToast("📋 Đã sao chép vào bộ nhớ tạm!");
+        showToast("Đã sao chép");
     }
 
     function toggleSpeakLongAnswer() {
@@ -277,12 +336,12 @@ ShellRoot {
         if (root.currentStatus === "speaking") {
             cmdRunner.commandList = [root.assistantBin, "--stop"];
             cmdRunner.running = true;
-            showToast("🔇 Đã dừng đọc");
+            showToast("Đã dừng đọc");
         } else {
             let toSpeak = root.longAnswerText.substring(0, 8000);
             cmdRunner.commandList = [root.assistantBin, "--speak", toSpeak];
             cmdRunner.running = true;
-            showToast("🔊 Đang đọc phản hồi...");
+            showToast("Đang đọc...");
         }
     }
 
@@ -290,16 +349,20 @@ ShellRoot {
         if (cmdRunner.running) cmdRunner.running = false;
         cmdRunner.commandList = [root.assistantBin, "--relisten"];
         cmdRunner.running = true;
-        showToast("⏹ Đã dừng, đang lắng nghe câu tiếp theo...");
+        showToast("Đang nghe câu mới...");
     }
 
-    function sendTextQuery(text, deep) {
+    function sendTextQuery(text, deep, keepCard) {
         if (!text || text.trim().length === 0) return;
         autoCollapseTimer.stop();
         hideTimer.stop();
         let query = text.trim();
         root.queryText = query;
         root.statusText = query;
+        root.cardSessionQuery = keepCard ? query : "";
+        root.lockedCardTierHeight = 0;
+        root.userScrolledUp = false;
+        textFlickable.contentY = 0;
         root.currentStatus = "thinking";
         root.isTextMode = false;
         root.userIsTyping = false;
@@ -317,13 +380,32 @@ ShellRoot {
     }
 
     function takeScreenshot() {
-        showToast("📸 Đang mở chụp màn hình...");
+        showToast("Chụp màn hình...");
         if (cmdRunner.running) cmdRunner.running = false;
         cmdRunner.commandList = [
             "/bin/sh", "-c",
             "if [ -n \"$HYPRLAND_INSTANCE_SIGNATURE\" ] && command -v grim >/dev/null 2>&1; then grim; elif command -v gnome-screenshot >/dev/null 2>&1; then gnome-screenshot -a; else gdbus call --session --dest org.freedesktop.portal.Desktop --object-path /org/freedesktop/portal/desktop --method org.freedesktop.portal.Screenshot.Screenshot '' \"{'interactive': <true>}\"; fi"
         ];
         cmdRunner.running = true;
+    }
+
+    function startVoiceEnrollment() {
+        root.isTextMode = false;
+        root.userIsTyping = false;
+        autoCollapseTimer.stop();
+        hideTimer.stop();
+        if (cmdRunner.running) cmdRunner.running = false;
+        cmdRunner.commandList = [root.assistantBin, "--enroll"];
+        cmdRunner.running = true;
+        showToast("Bắt đầu đăng ký giọng (5 lần Alexa)...");
+    }
+
+    function cancelVoiceEnrollment() {
+        if (cmdRunner.running) cmdRunner.running = false;
+        cmdRunner.commandList = [root.assistantBin, "--stop"];
+        cmdRunner.running = true;
+        root.currentStatus = "idle";
+        root.closeChat();
     }
 
     PanelWindow {
@@ -337,65 +419,115 @@ ShellRoot {
             bottom: true
         }
         margins {
-            bottom: 65   // Nâng cao 65px khỏi đáy màn hình để không bị Waybar / mép dưới che khuất
+            bottom: 48
         }
 
-        implicitWidth: Math.max(pillContainer.width, responseCard.width) + 60
-        implicitHeight: mainContent.height + 60
+        // Bề mặt cửa sổ cố định kích thước: tuyệt đối không resize surface ở mức WM/XWayland
+        implicitWidth: 580
+        implicitHeight: 560
         color: "transparent"
+
+        mask: Region {
+            Region { item: pillMaskItem }
+            Region { item: cardMaskItem }
+        }
 
         Item {
             id: mainContent
             anchors.horizontalCenter: parent.horizontalCenter
             anchors.bottom: parent.bottom
-            anchors.bottomMargin: 30
+            anchors.bottomMargin: 22
 
-            width: Math.max(pillContainer.width, responseCard.width)
-            height: (responseCard.cardVisibleHeight > 0 ? (responseCard.cardVisibleHeight + 14) : 0) + pillContainer.height
+            width: 520
+            height: 516
 
+            // Chỉ trượt nhẹ + mờ dần (không scale chữ -> hiển thị sắc nét tuyệt đối 60 FPS)
             opacity: root.isVisible ? 1.0 : 0.0
-            scale: root.isVisible ? 1.0 : 0.94
+            property real slideY: root.isVisible ? 0.0 : 10.0
 
-            Behavior on height {
-                NumberAnimation { duration: 280; easing.type: Easing.OutCubic }
+            transform: Translate {
+                y: mainContent.slideY
             }
+
             Behavior on opacity {
-                NumberAnimation { duration: 220; easing.type: Easing.OutCubic }
+                NumberAnimation { duration: 170; easing.type: Easing.OutCubic }
             }
-            Behavior on scale {
-                NumberAnimation { duration: 250; easing.type: Easing.OutBack; easing.overshoot: 1.05 }
+            Behavior on slideY {
+                NumberAnimation { duration: 190; easing.type: Easing.OutCubic }
+            }
+
+            // Vùng mask xuyên chuột cho phần nền phía trên
+            Item {
+                id: pillMaskItem
+                x: pillContainer.x - 10
+                y: pillContainer.y - 10
+                width: pillContainer.width + 20
+                height: pillContainer.height + 20
+            }
+
+            Item {
+                id: cardMaskItem
+                property real stableH: responseCard.shouldShowCard ? responseCard.targetHeight : 0
+                x: responseCard.x - 10
+                y: pillContainer.y - 10 - stableH - 10
+                width: responseCard.shouldShowCard ? (responseCard.width + 20) : 0
+                height: responseCard.shouldShowCard ? (stableH + 20) : 0
             }
 
             // ==========================================================
-            // COMPONENT 1: RESPONSE CARD (Auto-expanding Answer Box)
+            // COMPONENT 1: COMPACT RESPONSE CARD (480px, 3-tier height)
             // ==========================================================
             Item {
                 id: responseCard
                 anchors.bottom: pillContainer.top
-                anchors.bottomMargin: 14
+                anchors.bottomMargin: 10
                 anchors.horizontalCenter: parent.horizontalCenter
-                width: root.isTextMode ? 660 : 620
+                width: 480
 
                 HoverHandler {
                     id: cardHover
                     onHoveredChanged: {
                         if (hovered) {
                             autoCollapseTimer.stop();
-                        } else if (!root.isTextMode && !textInput.activeFocus && textInput.text.trim().length === 0 && root.currentStatus === "idle" && root.isLongAnswer && !root.isCardDismissed) {
-                            autoCollapseTimer.restart();
+                            hideTimer.stop();
+                        } else if (!root.isTextMode && !textInput.activeFocus && textInput.text.trim().length === 0 && root.currentStatus === "idle") {
+                            if (root.isLongAnswer && !root.isCardDismissed) {
+                                autoCollapseTimer.interval = 900;
+                                autoCollapseTimer.restart();
+                            } else if (root.isVisible) {
+                                hideTimer.restart();
+                            }
                         }
                     }
                 }
 
-                property bool shouldShowCard: !root.isCardDismissed && (root.isLongAnswer || (root.currentStatus === "thinking" && (root.queryText.length > 0 || root.statusText.length > 0)))
+                property bool shouldShowCard: !root.isCardDismissed && (
+                    root.isLongAnswer ||
+                    (root.currentStatus === "thinking" && root.cardSessionQuery.length > 0 && root.cardSessionQuery === root.queryText)
+                )
+
+                function syncCardTier() {
+                    if (!root.isLongAnswer) return;
+                    let needed = answerText.implicitHeight + 92;
+                    let tier = 195;
+                    if (needed > 295) tier = 395;
+                    else if (needed > 195) tier = 295;
+                    if (tier > root.lockedCardTierHeight) {
+                        root.lockedCardTierHeight = tier;
+                    }
+                }
+
+                Connections {
+                    target: root
+                    function onIsLongAnswerChanged() {
+                        responseCard.syncCardTier();
+                    }
+                }
 
                 property real targetHeight: {
                     if (!shouldShowCard) return 0;
-                    if (root.isLongAnswer) {
-                        let contentH = answerText.implicitHeight;
-                        return Math.min(460, Math.max(190, contentH + 120));
-                    }
-                    return 145;
+                    if (root.isLongAnswer) return Math.max(195, root.lockedCardTierHeight);
+                    return 112;
                 }
 
                 property real cardVisibleHeight: shouldShowCard ? targetHeight : 0
@@ -404,52 +536,85 @@ ShellRoot {
                 opacity: shouldShowCard ? 1.0 : 0.0
 
                 Behavior on cardVisibleHeight {
-                    NumberAnimation { duration: 300; easing.type: Easing.OutCubic }
+                    NumberAnimation { duration: 200; easing.type: Easing.OutCubic }
                 }
                 Behavior on opacity {
-                    NumberAnimation { duration: 240; easing.type: Easing.OutCubic }
+                    NumberAnimation { duration: 160; easing.type: Easing.OutCubic }
                 }
 
-                // 1. Ambient Background Glow
+                // Hào quang mảnh, dịu mắt thay vì viền cầu vồng rực
                 Rectangle {
                     anchors.fill: parent
-                    anchors.margins: -3
-                    radius: 26
-                    opacity: 0.45
+                    anchors.margins: -2
+                    radius: 20
+                    opacity: 0.24
                     gradient: Gradient {
                         orientation: Gradient.Horizontal
-                        GradientStop { position: 0.00; color: "#818cf8" }
-                        GradientStop { position: 0.50; color: "#c084fc" }
+                        GradientStop { position: 0.00; color: "#6366f1" }
+                        GradientStop { position: 0.50; color: "#a855f7" }
                         GradientStop { position: 1.00; color: "#38bdf8" }
                     }
                 }
 
-                // 2. Main Dark Obsidian Card Container
                 Rectangle {
                     id: cardBg
                     anchors.fill: parent
-                    radius: 24
-                    color: "#181922"  // Opaque dark slate
-                    border.width: 1.4
-                    border.color: "#323548"
+                    radius: 18
+                    color: "#12141c"
+                    border.width: 1
+                    border.color: root.currentStatus === "thinking" ? "#3b325c" : "#262a3a"
                     clip: true
+
+                    Behavior on border.color {
+                        ColorAnimation { duration: 200 }
+                    }
 
                     ColumnLayout {
                         anchors.fill: parent
-                        anchors.margins: 14
-                        spacing: 8
+                        anchors.leftMargin: 15
+                        anchors.rightMargin: 15
+                        anchors.topMargin: 11
+                        anchors.bottomMargin: 10
+                        spacing: 6
 
-                        // ── A. Header Row: User Query Prompt & AI Badge ──
+                        // ── A. Header tinh giản ──
                         RowLayout {
                             Layout.fillWidth: true
-                            Layout.preferredHeight: 30
+                            Layout.preferredHeight: 24
                             spacing: 8
 
-                            // Prompt & pencil icon (Left)
-                            Row {
+                            Item {
                                 Layout.fillWidth: true
+                                Layout.preferredHeight: 22
                                 Layout.alignment: Qt.AlignVCenter
-                                spacing: 6
+
+                                RowLayout {
+                                    anchors.fill: parent
+                                    spacing: 6
+
+                                    Rectangle {
+                                        width: 6
+                                        height: 6
+                                        radius: 3
+                                        color: root.accentColor
+                                        Layout.alignment: Qt.AlignVCenter
+
+                                        Behavior on color {
+                                            ColorAnimation { duration: 200 }
+                                        }
+                                    }
+
+                                    Text {
+                                        Layout.fillWidth: true
+                                        Layout.alignment: Qt.AlignVCenter
+                                        text: root.queryText.length > 0 ? root.queryText : (root.currentStatus === "thinking" ? "Đang xử lý..." : "Phản hồi")
+                                        color: "#94a3b8"
+                                        font.pixelSize: 13
+                                        font.family: "Noto Sans"
+                                        font.weight: Font.Medium
+                                        elide: Text.ElideRight
+                                    }
+                                }
 
                                 MouseArea {
                                     anchors.fill: parent
@@ -462,59 +627,35 @@ ShellRoot {
                                         textInput.forceActiveFocus();
                                     }
                                 }
-
-                                Text {
-                                    text: "✎"
-                                    font.pixelSize: 13
-                                    color: "#9ca3af"
-                                    anchors.verticalCenter: parent.verticalCenter
-                                }
-
-                                Text {
-                                    width: Math.min(parent.parent.width - 150, implicitWidth)
-                                    text: root.queryText.length > 0 ? root.queryText : (root.currentStatus === "thinking" ? "Đang xử lý yêu cầu..." : "Câu trả lời từ trợ lý AI")
-                                    color: "#9ca3af"
-                                    font.pixelSize: 14
-                                    font.weight: Font.Normal
-                                    elide: Text.ElideRight
-                                    anchors.verticalCenter: parent.verticalCenter
-                                }
                             }
 
-                            // Badge "AI Phản hồi" / "Suy luận" (Right)
-                            Rectangle {
-                                Layout.preferredHeight: 24
-                                Layout.preferredWidth: badgeText.implicitWidth + 16
-                                radius: 12
-                                color: root.currentStatus === "thinking" ? "#2e2344" : "#252838"
-                                border.width: 1
-                                border.color: root.currentStatus === "thinking" ? "#6d28d9" : "#3f445a"
+                            // Trạng thái gọn nhẹ
+                            Text {
                                 Layout.alignment: Qt.AlignVCenter
-
-                                Text {
-                                    id: badgeText
-                                    anchors.centerIn: parent
-                                    text: root.currentStatus === "thinking" ? (root.isDeepThinking ? "🧠 Suy luận sâu" : "⚡ Đang suy nghĩ") : "AI Phản hồi"
-                                    font.pixelSize: 11
-                                    font.weight: Font.Medium
-                                    color: root.currentStatus === "thinking" ? "#c084fc" : "#a78bfa"
-                                }
+                                visible: root.currentStatus === "thinking" || root.isDeepThinking
+                                text: root.currentStatus === "thinking"
+                                    ? (root.isDeepThinking ? "Suy luận sâu" : "Đang nghĩ")
+                                    : ""
+                                font.pixelSize: 11
+                                font.family: "Noto Sans"
+                                font.weight: Font.Medium
+                                color: "#a78bfa"
                             }
 
-                            // Close Button (✕)
+                            // Nút đóng mảnh (✕)
                             Rectangle {
-                                Layout.preferredWidth: 26
-                                Layout.preferredHeight: 26
-                                radius: 13
-                                color: closeCardMouse.containsMouse ? "#2f3344" : "transparent"
+                                Layout.preferredWidth: 22
+                                Layout.preferredHeight: 22
+                                radius: 11
+                                color: closeCardMouse.containsMouse ? "#252938" : "transparent"
                                 Layout.alignment: Qt.AlignVCenter
 
                                 Text {
                                     anchors.centerIn: parent
                                     text: "✕"
-                                    font.pixelSize: 12
-                                    font.weight: Font.Bold
-                                    color: closeCardMouse.containsMouse ? "#ffffff" : "#9ca3af"
+                                    font.pixelSize: 11
+                                    font.family: "Noto Sans"
+                                    color: closeCardMouse.containsMouse ? "#f8fafc" : "#64748b"
                                 }
 
                                 MouseArea {
@@ -527,167 +668,175 @@ ShellRoot {
                             }
                         }
 
-                        // ── B. Content Scroll Area (Flowing Answer Text or Thinking Skeleton) ──
+                        // Đường phân cách mảnh
+                        Rectangle {
+                            Layout.fillWidth: true
+                            Layout.preferredHeight: 1
+                            color: "#1e2230"
+                        }
+
+                        // ── B. Nội dung câu trả lời / Shimmer suy luận ──
                         Item {
                             Layout.fillWidth: true
                             Layout.fillHeight: true
                             clip: true
 
-                            // 1. Thinking Skeleton View (Shimmer khi đang suy luận)
                             Item {
                                 id: thinkingSkeleton
                                 anchors.fill: parent
-                                visible: root.currentStatus === "thinking" && !root.isLongAnswer
-                                property real shimmerOpacity: 0.45
+                                property bool active: root.currentStatus === "thinking" && !root.isLongAnswer
+                                opacity: active ? 1.0 : 0.0
+                                visible: opacity > 0.01
+                                property real shimmerOpacity: 0.35
+
+                                Behavior on opacity {
+                                    NumberAnimation { duration: 140; easing.type: Easing.OutCubic }
+                                }
 
                                 SequentialAnimation on shimmerOpacity {
-                                    running: thinkingSkeleton.visible
+                                    running: thinkingSkeleton.active && thinkingSkeleton.visible
                                     loops: Animation.Infinite
-                                    NumberAnimation { from: 0.35; to: 0.85; duration: 800; easing.type: Easing.InOutSine }
-                                    NumberAnimation { from: 0.85; to: 0.35; duration: 800; easing.type: Easing.InOutSine }
+                                    NumberAnimation { from: 0.25; to: 0.65; duration: 750; easing.type: Easing.InOutSine }
+                                    NumberAnimation { from: 0.65; to: 0.25; duration: 750; easing.type: Easing.InOutSine }
                                 }
 
                                 ColumnLayout {
-                                    anchors.centerIn: parent
-                                    width: parent.width - 24
-                                    spacing: 10
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    width: parent.width
+                                    spacing: 8
 
-                                    // Status / Thinking message with icon
-                                    RowLayout {
-                                        spacing: 8
-                                        Layout.alignment: Qt.AlignHCenter
-
-                                        Text {
-                                            text: root.isDeepThinking ? "🧠" : "✨"
-                                            font.pixelSize: 14
-                                        }
-
-                                        Text {
-                                            text: root.isDeepThinking ? "Đang suy luận logic sâu với Qwen3 (4B)..." : (root.statusText.length > 0 ? root.statusText : "Đang xử lý thông tin...")
-                                            color: "#e0e7ff"
-                                            font.pixelSize: 13
-                                            font.weight: Font.Medium
-                                        }
+                                    Text {
+                                        text: root.isDeepThinking ? "Đang phân tích sâu với Qwen3..." : (root.statusText.length > 0 ? root.statusText : "Đang tổng hợp câu trả lời...")
+                                        color: "#cbd5e1"
+                                        font.pixelSize: 13
+                                        font.family: "Noto Sans"
+                                        elide: Text.ElideRight
+                                        Layout.fillWidth: true
                                     }
 
-                                    // Skeleton Bar 1
                                     Rectangle {
-                                        Layout.preferredWidth: parent.width * 0.90
-                                        Layout.preferredHeight: 12
-                                        Layout.alignment: Qt.AlignHCenter
-                                        radius: 6
-                                        color: "#313448"
+                                        Layout.fillWidth: true
+                                        Layout.preferredHeight: 9
+                                        radius: 4.5
+                                        color: "#272b3d"
                                         opacity: thinkingSkeleton.shimmerOpacity
                                     }
 
-                                    // Skeleton Bar 2
                                     Rectangle {
-                                        Layout.preferredWidth: parent.width * 0.65
-                                        Layout.preferredHeight: 12
-                                        Layout.alignment: Qt.AlignHCenter
-                                        radius: 6
-                                        color: "#282b3c"
+                                        Layout.preferredWidth: parent.width * 0.68
+                                        Layout.preferredHeight: 9
+                                        radius: 4.5
+                                        color: "#222638"
                                         opacity: thinkingSkeleton.shimmerOpacity * 0.85
                                     }
                                 }
                             }
 
-                            // 2. Real Answer View (Flickable khi có câu trả lời)
                             Flickable {
                                 id: textFlickable
                                 anchors.fill: parent
-                                visible: !thinkingSkeleton.visible
+                                opacity: thinkingSkeleton.active ? 0.0 : 1.0
+                                visible: opacity > 0.01
                                 contentWidth: width
                                 contentHeight: answerText.implicitHeight
                                 boundsBehavior: Flickable.StopAtBounds
                                 clip: true
 
+                                Behavior on opacity {
+                                    NumberAnimation { duration: 140; easing.type: Easing.OutCubic }
+                                }
+
+                                Behavior on contentY {
+                                    enabled: !root.userScrolledUp
+                                    NumberAnimation { duration: 130; easing.type: Easing.OutCubic }
+                                }
+
+                                function followTailIfNeeded() {
+                                    if (!root.userScrolledUp && (root.currentStatus === "speaking" || root.currentStatus === "thinking")) {
+                                        let maxScroll = Math.max(0, contentHeight - height);
+                                        if (maxScroll > 0) {
+                                            contentY = maxScroll;
+                                        }
+                                    }
+                                }
+
+                                onContentHeightChanged: followTailIfNeeded()
+                                onHeightChanged: followTailIfNeeded()
+
                                 WheelHandler {
                                     target: textFlickable
                                     onWheel: (event) => {
-                                        textFlickable.contentY = Math.max(0, Math.min(textFlickable.contentHeight - textFlickable.height, textFlickable.contentY - event.angleDelta.y));
+                                        let maxY = Math.max(0, textFlickable.contentHeight - textFlickable.height);
+                                        let nextY = Math.max(0, Math.min(maxY, textFlickable.contentY - event.angleDelta.y));
+                                        textFlickable.contentY = nextY;
+                                        root.userScrolledUp = nextY < maxY - 14;
                                     }
                                 }
 
                                 TextEdit {
                                     id: answerText
-                                    width: parent.width - 8
+                                    width: textFlickable.width - 8
                                     text: root.longAnswerText
-                                    color: "#f1f5f9"
-                                    font.pixelSize: 15
-                                    font.family: "Noto Sans, Inter, Roboto, sans-serif"
+                                    color: "#e8ecf4"
+                                    font.pixelSize: 14
+                                    font.family: "Noto Sans"
                                     font.weight: Font.Normal
                                     wrapMode: TextEdit.Wrap
                                     readOnly: true
                                     selectByMouse: true
+                                    activeFocusOnPress: false
                                     cursorVisible: false
                                     selectionColor: "#3b82f6"
+                                    onImplicitHeightChanged: responseCard.syncCardTier()
                                 }
                             }
 
-                            // Sleek Minimal Scroll Indicator
+                            // Thanh cuộn siêu mảnh
                             Rectangle {
                                 anchors.right: parent.right
-                                anchors.rightMargin: 1
-                                visible: !thinkingSkeleton.visible && textFlickable.contentHeight > textFlickable.height
-                                width: 4
-                                radius: 2
+                                visible: !thinkingSkeleton.active && textFlickable.contentHeight > textFlickable.height
+                                width: 3
+                                radius: 1.5
                                 color: "#475569"
-                                opacity: 0.7
-                                height: Math.max(20, textFlickable.height * (textFlickable.height / Math.max(1, textFlickable.contentHeight)))
+                                opacity: 0.55
+                                height: Math.max(18, textFlickable.height * (textFlickable.height / Math.max(1, textFlickable.contentHeight)))
                                 y: (textFlickable.contentY / Math.max(1, (textFlickable.contentHeight - textFlickable.height))) * (textFlickable.height - height)
                             }
                         }
 
-                        // ── C. Footer Toolbar Row (Copy, Regenerate, Feedback, Speaker) ──
+                        // ── C. Thanh công cụ tối giản (chỉ các nút cần thiết, đồng bộ monochrome) ──
                         RowLayout {
                             Layout.fillWidth: true
-                            Layout.preferredHeight: root.isLongAnswer ? 38 : 0
+                            Layout.preferredHeight: root.isLongAnswer ? 26 : 0
                             visible: root.isLongAnswer
-                            spacing: 8
+                            spacing: 6
 
-                            // 1. Regenerate Button (↻)
+                            // Sao chép (icon vector 2 khung mảnh)
                             Rectangle {
-                                Layout.preferredWidth: 34
-                                Layout.preferredHeight: 34
-                                radius: 17
-                                color: regenMouse.containsMouse ? "#2d3142" : "#1f222e"
-                                border.width: 1
-                                border.color: regenMouse.containsMouse ? "#60a5fa" : "#374151"
+                                Layout.preferredWidth: 26
+                                Layout.preferredHeight: 26
+                                radius: 13
+                                color: copyMouse.containsMouse ? "#222638" : "transparent"
 
-                                Text {
+                                Item {
                                     anchors.centerIn: parent
-                                    text: "↻"
-                                    font.pixelSize: 16
-                                    font.weight: Font.Bold
-                                    color: regenMouse.containsMouse ? "#93c5fd" : "#d1d5db"
-                                }
+                                    width: 13
+                                    height: 13
 
-                                MouseArea {
-                                    id: regenMouse
-                                    anchors.fill: parent
-                                    hoverEnabled: true
-                                    cursorShape: Qt.PointingHandCursor
-                                    onClicked: {
-                                        root.showToast("🔄 Đang tạo lại câu trả lời...");
-                                        root.sendTextQuery(root.queryText, root.isDeepThinking);
+                                    Rectangle {
+                                        x: 3; y: 0
+                                        width: 9; height: 9; radius: 1.5
+                                        color: "transparent"
+                                        border.width: 1.3
+                                        border.color: copyMouse.containsMouse ? "#c4b5fd" : "#94a3b8"
                                     }
-                                }
-                            }
-
-                            // 2. Copy Button (📋)
-                            Rectangle {
-                                Layout.preferredWidth: 34
-                                Layout.preferredHeight: 34
-                                radius: 17
-                                color: copyMouse.containsMouse ? "#2d3142" : "#1f222e"
-                                border.width: 1
-                                border.color: copyMouse.containsMouse ? "#a78bfa" : "#374151"
-
-                                Text {
-                                    anchors.centerIn: parent
-                                    text: "📋"
-                                    font.pixelSize: 14
+                                    Rectangle {
+                                        x: 0; y: 3
+                                        width: 9; height: 9; radius: 1.5
+                                        color: "#12141c"
+                                        border.width: 1.3
+                                        border.color: copyMouse.containsMouse ? "#c4b5fd" : "#94a3b8"
+                                    }
                                 }
 
                                 MouseArea {
@@ -699,106 +848,46 @@ ShellRoot {
                                 }
                             }
 
-                            // 3. Thumbs Up (👍)
+                            // Tạo lại câu trả lời
                             Rectangle {
-                                Layout.preferredWidth: 34
-                                Layout.preferredHeight: 34
-                                radius: 17
-                                color: (root.isLiked || likeMouse.containsMouse) ? "#23382c" : "#1f222e"
-                                border.width: 1
-                                border.color: root.isLiked ? "#4ade80" : (likeMouse.containsMouse ? "#6ee7b7" : "#374151")
+                                Layout.preferredWidth: 26
+                                Layout.preferredHeight: 26
+                                radius: 13
+                                color: regenMouse.containsMouse ? "#222638" : "transparent"
 
                                 Text {
                                     anchors.centerIn: parent
-                                    text: "👍"
-                                    font.pixelSize: 13
-                                }
-
-                                MouseArea {
-                                    id: likeMouse
-                                    anchors.fill: parent
-                                    hoverEnabled: true
-                                    cursorShape: Qt.PointingHandCursor
-                                    onClicked: {
-                                        root.isLiked = !root.isLiked;
-                                        root.isDisliked = false;
-                                        root.showToast(root.isLiked ? "Cảm ơn bạn đã khen! 👍" : "");
-                                    }
-                                }
-                            }
-
-                            // 4. Thumbs Down (👎)
-                            Rectangle {
-                                Layout.preferredWidth: 34
-                                Layout.preferredHeight: 34
-                                radius: 17
-                                color: (root.isDisliked || dislikeMouse.containsMouse) ? "#3b2229" : "#1f222e"
-                                border.width: 1
-                                border.color: root.isDisliked ? "#f87171" : (dislikeMouse.containsMouse ? "#fca5a5" : "#374151")
-
-                                Text {
-                                    anchors.centerIn: parent
-                                    text: "👎"
-                                    font.pixelSize: 13
-                                }
-
-                                MouseArea {
-                                    id: dislikeMouse
-                                    anchors.fill: parent
-                                    hoverEnabled: true
-                                    cursorShape: Qt.PointingHandCursor
-                                    onClicked: {
-                                        root.isDisliked = !root.isDisliked;
-                                        root.isLiked = false;
-                                        root.showToast(root.isDisliked ? "Đã ghi nhận góp ý của bạn! 👎" : "");
-                                    }
-                                }
-                            }
-
-                            Item {
-                                Layout.fillWidth: true
-                            }
-
-                            // 5. Stop & Relisten Button in Card (⏹) (Chỉ hiện khi speaking)
-                            Rectangle {
-                                Layout.preferredWidth: 36
-                                Layout.preferredHeight: 36
-                                radius: 18
-                                visible: root.currentStatus === "thinking" || root.currentStatus === "speaking"
-                                color: cardStopMouse.containsMouse ? "#33ef4444" : "#1aef4444"
-                                border.width: 1.2
-                                border.color: "#ef4444"
-
-                                Text {
-                                    anchors.centerIn: parent
-                                    text: "⏹"
+                                    text: "↻"
                                     font.pixelSize: 14
-                                    color: "#ef4444"
+                                    font.family: "Noto Sans"
+                                    color: regenMouse.containsMouse ? "#93c5fd" : "#94a3b8"
                                 }
 
                                 MouseArea {
-                                    id: cardStopMouse
+                                    id: regenMouse
                                     anchors.fill: parent
                                     hoverEnabled: true
                                     cursorShape: Qt.PointingHandCursor
-                                    onEntered: root.showToast("Bấm để dừng và nói câu mới")
-                                    onClicked: root.interruptAndListen()
+                                    onClicked: {
+                                        root.showToast("Đang tạo lại...");
+                                        root.sendTextQuery(root.queryText, root.isDeepThinking, true);
+                                    }
                                 }
                             }
 
-                            // 6. Speaker Button (🔊 / 🔇)
+                            // Đọc / Dừng đọc câu trả lời
                             Rectangle {
-                                Layout.preferredWidth: 36
-                                Layout.preferredHeight: 36
-                                radius: 18
-                                color: speakerMouse.containsMouse ? "#2d3142" : "#1f222e"
-                                border.width: 1.2
-                                border.color: root.currentStatus === "speaking" ? "#38bdf8" : (speakerMouse.containsMouse ? "#94a3b8" : "#374151")
+                                Layout.preferredWidth: 26
+                                Layout.preferredHeight: 26
+                                radius: 13
+                                color: speakerMouse.containsMouse ? "#222638" : "transparent"
 
                                 Text {
                                     anchors.centerIn: parent
-                                    text: root.currentStatus === "speaking" ? "🔇" : "🔊"
-                                    font.pixelSize: 15
+                                    text: root.currentStatus === "speaking" ? "❚❚" : "▶"
+                                    font.pixelSize: root.currentStatus === "speaking" ? 9 : 10
+                                    font.family: "Noto Sans"
+                                    color: root.currentStatus === "speaking" ? "#38bdf8" : (speakerMouse.containsMouse ? "#e2e8f0" : "#94a3b8")
                                 }
 
                                 MouseArea {
@@ -809,171 +898,187 @@ ShellRoot {
                                     onClicked: root.toggleSpeakLongAnswer()
                                 }
                             }
-                        }
 
-                        // ── D. Bottom Center Handle Bar ──
-                        Rectangle {
-                            Layout.alignment: Qt.AlignHCenter
-                            Layout.preferredWidth: 36
-                            Layout.preferredHeight: 4
-                            radius: 2
-                            color: "#475569"
+                            Item { Layout.fillWidth: true }
+
+                            // Ngắt lời để hỏi câu mới (chỉ hiện khi đang nghĩ / nói)
+                            Rectangle {
+                                Layout.preferredWidth: 26
+                                Layout.preferredHeight: 26
+                                radius: 13
+                                visible: root.currentStatus === "thinking" || root.currentStatus === "speaking"
+                                color: cardStopMouse.containsMouse ? "#33ef4444" : "#18ef4444"
+
+                                Rectangle {
+                                    anchors.centerIn: parent
+                                    width: 8
+                                    height: 8
+                                    radius: 1.5
+                                    color: "#f87171"
+                                }
+
+                                MouseArea {
+                                    id: cardStopMouse
+                                    anchors.fill: parent
+                                    hoverEnabled: true
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: root.interruptAndListen()
+                                }
+                            }
                         }
                     }
                 }
             }
 
             // ==========================================================
-            // COMPONENT 2: CAPSULE PILL CONTAINER (At the bottom)
+            // COMPONENT 2: SLEEK CAPSULE PILL (430x44 -> 470x80 enroll -> 500x94 chat)
             // ==========================================================
             Item {
                 id: pillContainer
                 anchors.bottom: parent.bottom
                 anchors.horizontalCenter: parent.horizontalCenter
 
-                width: root.isTextMode ? 660 : 580
-                height: root.isTextMode ? 122 : 56
+                width: root.isTextMode ? 500 : (root.currentStatus === "enrolling" ? 470 : 430)
+                height: root.isTextMode ? 94 : (root.currentStatus === "enrolling" ? 80 : 44)
 
                 HoverHandler {
                     id: pillHover
                     onHoveredChanged: {
                         if (hovered) {
                             autoCollapseTimer.stop();
-                        } else if (!root.isTextMode && !textInput.activeFocus && textInput.text.trim().length === 0 && root.currentStatus === "idle" && root.isLongAnswer && !root.isCardDismissed) {
-                            autoCollapseTimer.restart();
+                            hideTimer.stop();
+                        } else if (!root.isTextMode && !textInput.activeFocus && textInput.text.trim().length === 0 && root.currentStatus === "idle") {
+                            if (root.isLongAnswer && !root.isCardDismissed) {
+                                autoCollapseTimer.interval = 900;
+                                autoCollapseTimer.restart();
+                            } else if (root.isVisible) {
+                                hideTimer.restart();
+                            }
                         }
                     }
                 }
 
                 Behavior on width {
-                    NumberAnimation { duration: 250; easing.type: Easing.OutCubic }
+                    NumberAnimation { duration: 200; easing.type: Easing.OutCubic }
                 }
                 Behavior on height {
-                    NumberAnimation { duration: 250; easing.type: Easing.OutCubic }
+                    NumberAnimation { duration: 200; easing.type: Easing.OutCubic }
                 }
 
-                // ── 1. Soft Ambient Multi-color Gradient Glow ──
+                // Hào quang viền cực mảnh dịu mắt
                 Rectangle {
                     id: ambientGlow
                     anchors.fill: parent
-                    anchors.margins: -4
-                    radius: root.isTextMode ? 28 : 32
-                    scale: 1.02
-                    opacity: (root.currentStatus === "listening" || root.isTextMode) ? 0.85 : 0.55
+                    anchors.margins: -2
+                    radius: root.isTextMode ? 22 : 24
+                    opacity: (root.currentStatus === "listening" || root.isTextMode) ? 0.38 : (root.currentStatus === "idle" ? 0.14 : 0.28)
 
                     gradient: Gradient {
                         orientation: Gradient.Horizontal
-                        GradientStop { position: 0.00; color: "#818cf8" }  // Tím ánh lam
-                        GradientStop { position: 0.32; color: "#c084fc" }  // Tím pastel
-                        GradientStop { position: 0.68; color: "#f472b6" }  // Hồng phấn
-                        GradientStop { position: 1.00; color: "#fb923c" }  // Cam đào ấm
+                        GradientStop { position: 0.00; color: "#6366f1" }
+                        GradientStop { position: 0.45; color: "#a855f7" }
+                        GradientStop { position: 1.00; color: "#38bdf8" }
                     }
 
                     Behavior on opacity {
-                        NumberAnimation { duration: 280 }
+                        NumberAnimation { duration: 220 }
                     }
                     Behavior on radius {
-                        NumberAnimation { duration: 250 }
+                        NumberAnimation { duration: 200 }
                     }
                 }
 
-                // ── 2. Subtle Secondary Border Aura when Active ──
-                Rectangle {
-                    anchors.fill: parent
-                    anchors.margins: -1
-                    radius: root.isTextMode ? 26 : 30
-                    color: "transparent"
-                    border.width: 1.6
-                    border.color: {
-                        if (root.currentStatus === "listening") return "#f472b6";
-                        if (root.currentStatus === "thinking") return "#c084fc";
-                        if (root.currentStatus === "speaking") return "#38bdf8";
-                        return "#a78bfa";
-                    }
-                    opacity: 0.70
-
-                    Behavior on border.color {
-                        ColorAnimation { duration: 250 }
-                    }
-                }
-
-                // ── 3. Main Dark Obsidian Capsule Container ──
+                // Viền chính tối giản, đổi màu nhẹ theo trạng thái
                 Rectangle {
                     id: mainBg
                     anchors.fill: parent
-                    radius: root.isTextMode ? 25 : 28
-                    color: "#181922"  // Opaque dark slate
-                    border.width: 1.4
-                    border.color: "#323544"
+                    radius: root.isTextMode ? 20 : 22
+                    color: "#12141c"
+                    border.width: 1
+                    border.color: {
+                        if (root.currentStatus === "enrolling") return "#10b981";
+                        if (root.currentStatus === "listening") return "#b8558c";
+                        if (root.currentStatus === "thinking") return "#6e55b8";
+                        if (root.currentStatus === "speaking") return "#2d89b8";
+                        return "#2a2e40";
+                    }
                     clip: true
 
                     Behavior on radius {
-                        NumberAnimation { duration: 250 }
+                        NumberAnimation { duration: 200 }
+                    }
+                    Behavior on border.color {
+                        ColorAnimation { duration: 220 }
                     }
 
-                    // Chuột phải vào capsule để ẩn nhanh tức thì
+                    // Chuột phải ẩn nhanh
                     MouseArea {
                         anchors.fill: parent
                         acceptedButtons: Qt.RightButton
                         cursorShape: Qt.PointingHandCursor
                         onClicked: {
-                            root.isVisible = false;
                             root.currentStatus = "idle";
-                            root.isLongAnswer = false;
+                            root.closeChat();
                         }
                     }
 
                     // ==========================================================
-                    // VIEW 1: CAPSULE PILL MODE
+                    // VIEW 1: SLIM VOICE CAPSULE (430x44)
                     // ==========================================================
                     Item {
                         id: pillView
                         anchors.fill: parent
-                        anchors.leftMargin: 18
-                        anchors.rightMargin: 16
-                        visible: !root.isTextMode
-                        opacity: root.isTextMode ? 0.0 : 1.0
+                        anchors.leftMargin: 12
+                        anchors.rightMargin: 10
+                        visible: opacity > 0.01
+                        opacity: (root.isTextMode || root.currentStatus === "enrolling") ? 0.0 : 1.0
 
                         Behavior on opacity {
-                            NumberAnimation { duration: 180 }
+                            NumberAnimation { duration: 150; easing.type: Easing.OutCubic }
                         }
 
                         RowLayout {
                             anchors.fill: parent
-                            spacing: 14
+                            spacing: 10
 
-                            // --- Left: Camera Icon Button ---
+                            // Camera vector nhỏ gọn
                             Item {
-                                Layout.preferredWidth: 32
-                                Layout.preferredHeight: 32
+                                Layout.preferredWidth: 28
+                                Layout.preferredHeight: 28
                                 Layout.alignment: Qt.AlignVCenter
 
                                 Rectangle {
-                                    anchors.centerIn: parent
-                                    width: 22
-                                    height: 16
-                                    radius: 3.5
-                                    color: "transparent"
-                                    border.width: 1.8
-                                    border.color: camMouse.containsMouse ? "#ffffff" : "#d1d5db"
+                                    anchors.fill: parent
+                                    radius: 14
+                                    color: camMouse.containsMouse ? "#222638" : "transparent"
 
                                     Rectangle {
                                         anchors.centerIn: parent
-                                        width: 7
-                                        height: 7
-                                        radius: 3.5
+                                        width: 16
+                                        height: 12
+                                        radius: 2.5
                                         color: "transparent"
-                                        border.width: 1.6
-                                        border.color: camMouse.containsMouse ? "#ffffff" : "#d1d5db"
-                                    }
+                                        border.width: 1.4
+                                        border.color: camMouse.containsMouse ? "#f8fafc" : "#94a3b8"
 
-                                    Rectangle {
-                                        x: 3
-                                        y: -3
-                                        width: 5
-                                        height: 2.5
-                                        radius: 1
-                                        color: camMouse.containsMouse ? "#ffffff" : "#d1d5db"
+                                        Rectangle {
+                                            anchors.centerIn: parent
+                                            width: 5
+                                            height: 5
+                                            radius: 2.5
+                                            color: "transparent"
+                                            border.width: 1.3
+                                            border.color: camMouse.containsMouse ? "#f8fafc" : "#94a3b8"
+                                        }
+
+                                        Rectangle {
+                                            x: 2.5
+                                            y: -2.5
+                                            width: 4
+                                            height: 2
+                                            radius: 0.8
+                                            color: camMouse.containsMouse ? "#f8fafc" : "#94a3b8"
+                                        }
                                     }
                                 }
 
@@ -986,7 +1091,7 @@ ShellRoot {
                                 }
                             }
 
-                            // --- Middle: Status & Placeholder Text ---
+                            // Văn bản trạng thái giữa thanh
                             Item {
                                 Layout.fillWidth: true
                                 Layout.fillHeight: true
@@ -995,96 +1100,104 @@ ShellRoot {
                                     anchors.fill: parent
                                     cursorShape: Qt.PointingHandCursor
                                     onClicked: {
+                                        if (root.currentStatus === "listening") {
+                                            if (cmdRunner.running) cmdRunner.running = false;
+                                            cmdRunner.commandList = [root.assistantBin, "--stop"];
+                                            cmdRunner.running = true;
+                                        }
                                         root.isTextMode = true;
                                         textInput.forceActiveFocus();
+                                        root.requestWindowFocus();
                                     }
                                 }
 
-                                RowLayout {
-                                    anchors.fill: parent
-                                    spacing: 8
-
-                                    Text {
-                                        Layout.fillWidth: true
-                                        Layout.alignment: Qt.AlignVCenter
-                                        text: {
-                                            if (root.toastMessage) return root.toastMessage;
-                                            if (root.statusText && root.statusText.length > 0) return root.statusText;
-                                            if (root.currentStatus === "listening") return "Tôi đang nghe...";
-                                            if (root.currentStatus === "thinking") return "Đang suy luận...";
-                                            if (root.currentStatus === "speaking") return "Đang trả lời...";
-                                            return "Tôi đang nghe...";
-                                        }
-                                        color: (root.currentStatus === "idle" && !root.statusText) ? "#9ca3af" : "#f3f4f6"
-                                        font.pixelSize: 15
-                                        font.weight: Font.Medium
-                                        elide: Text.ElideRight
-                                        maximumLineCount: 1
+                                Text {
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    width: parent.width
+                                    text: {
+                                        if (root.toastMessage) return root.toastMessage;
+                                        if (root.isLongAnswer && root.currentStatus === "speaking") return "Đang trả lời...";
+                                        if (root.statusText && root.statusText.length > 0) return root.statusText.replace(/\s+/g, " ").trim();
+                                        if (root.currentStatus === "listening") return "Đang nghe...";
+                                        if (root.currentStatus === "thinking") return "Đang nghĩ...";
+                                        if (root.currentStatus === "speaking") return "Đang trả lời...";
+                                        return "Sẵn sàng";
                                     }
+                                    color: (root.currentStatus === "idle" && !root.statusText) ? "#94a3b8" : "#e2e8f0"
+                                    font.pixelSize: 14
+                                    font.family: "Noto Sans"
+                                    font.weight: Font.Medium
+                                    elide: Text.ElideRight
+                                    maximumLineCount: 1
                                 }
                             }
 
-                            // --- Right 1: Colorful 4-bar Waveform Visualizer ---
+                            // 4 thanh sóng mảnh (chỉ 1 animation khi hoạt động, không xung đột Behavior)
                             Row {
                                 Layout.alignment: Qt.AlignVCenter
-                                spacing: 4
+                                spacing: 3
 
                                 Repeater {
                                     model: [
-                                        { color: "#fb923c", baseH: 9,  activeH: 22, dur: 220 },
-                                        { color: "#f472b6", baseH: 15, activeH: 30, dur: 260 },
-                                        { color: "#a855f7", baseH: 19, activeH: 26, dur: 240 },
-                                        { color: "#38bdf8", baseH: 11, activeH: 20, dur: 280 }
+                                        { color: "#818cf8", baseH: 7,  activeH: 16, dur: 240 },
+                                        { color: "#c084fc", baseH: 12, activeH: 22, dur: 280 },
+                                        { color: "#f472b6", baseH: 15, activeH: 19, dur: 260 },
+                                        { color: "#38bdf8", baseH: 9,  activeH: 15, dur: 300 }
                                     ]
 
                                     Rectangle {
                                         id: waveBar
                                         required property var modelData
                                         required property int index
-                                        width: 4
-                                        radius: 2
+                                        property bool animating: root.currentStatus === "listening" || root.currentStatus === "speaking"
+                                        width: 3
+                                        radius: 1.5
+                                        height: modelData.baseH
                                         color: modelData.color
-                                        height: (root.currentStatus === "listening" || root.currentStatus === "speaking") ? modelData.activeH : modelData.baseH
+                                        anchors.verticalCenter: parent ? parent.verticalCenter : undefined
+                                        opacity: animating ? 0.95 : 0.45
 
-                                        Behavior on height {
-                                            NumberAnimation { duration: 180; easing.type: Easing.InOutQuad }
+                                        Behavior on opacity {
+                                            NumberAnimation { duration: 180 }
+                                        }
+
+                                        onAnimatingChanged: {
+                                            if (!animating) {
+                                                height = modelData.baseH;
+                                            }
                                         }
 
                                         SequentialAnimation on height {
-                                            running: root.currentStatus === "listening" || root.currentStatus === "speaking"
+                                            running: waveBar.animating
                                             loops: Animation.Infinite
-                                            PauseAnimation { duration: waveBar.index * 60 }
-                                            NumberAnimation { to: waveBar.modelData.activeH; duration: waveBar.modelData.dur; easing.type: Easing.InOutQuad }
-                                            NumberAnimation { to: 6; duration: waveBar.modelData.dur - 30; easing.type: Easing.InOutQuad }
+                                            PauseAnimation { duration: waveBar.index * 55 }
+                                            NumberAnimation { to: waveBar.modelData.activeH; duration: waveBar.modelData.dur; easing.type: Easing.InOutSine }
+                                            NumberAnimation { to: 5; duration: waveBar.modelData.dur - 30; easing.type: Easing.InOutSine }
                                         }
                                     }
                                 }
                             }
 
-                            // --- Right 1.5: Stop & Relisten Button (⏹) (Chỉ hiện khi thinking hoặc speaking) ---
+                            // Nút Dừng & Hỏi lại (chỉ hiện khi đang nghĩ / nói)
                             Item {
-                                Layout.preferredWidth: 34
-                                Layout.preferredHeight: 34
+                                Layout.preferredWidth: 26
+                                Layout.preferredHeight: 26
                                 Layout.alignment: Qt.AlignVCenter
                                 visible: root.currentStatus === "thinking" || root.currentStatus === "speaking"
 
                                 Rectangle {
                                     anchors.fill: parent
-                                    radius: 17
-                                    color: stopMouse.containsMouse ? "#40ef4444" : "#20ef4444"
-                                    border.width: 1.6
-                                    border.color: "#ef4444"
-                                    scale: stopMouse.pressed ? 0.90 : (stopMouse.containsMouse ? 1.08 : 1.0)
+                                    radius: 13
+                                    color: stopMouse.containsMouse ? "#33ef4444" : "#1aef4444"
+                                    border.width: 1
+                                    border.color: "#ccef4444"
 
-                                    Behavior on scale {
-                                        NumberAnimation { duration: 120 }
-                                    }
-
-                                    Text {
+                                    Rectangle {
                                         anchors.centerIn: parent
-                                        text: "⏹"
-                                        font.pixelSize: 14
-                                        color: "#ef4444"
+                                        width: 8
+                                        height: 8
+                                        radius: 1.5
+                                        color: "#f87171"
                                     }
                                 }
 
@@ -1093,35 +1206,29 @@ ShellRoot {
                                     anchors.fill: parent
                                     hoverEnabled: true
                                     cursorShape: Qt.PointingHandCursor
-                                    onEntered: root.showToast("Bấm để dừng và nói câu mới")
                                     onClicked: root.interruptAndListen()
                                 }
                             }
 
-                            // --- Right 2: Circular Plus Button (+) ---
+                            // Nút chuyển sang chế độ gõ (+)
                             Item {
-                                Layout.preferredWidth: 32
-                                Layout.preferredHeight: 32
+                                Layout.preferredWidth: 26
+                                Layout.preferredHeight: 26
                                 Layout.alignment: Qt.AlignVCenter
 
                                 Rectangle {
                                     anchors.fill: parent
-                                    radius: 16
-                                    color: plusMouse.containsMouse ? "#26ffffff" : "transparent"
-                                    border.width: 1.8
-                                    border.color: plusMouse.containsMouse ? "#ffffff" : "#f1f5f9"
-                                    scale: plusMouse.pressed ? 0.92 : (plusMouse.containsMouse ? 1.06 : 1.0)
-
-                                    Behavior on scale {
-                                        NumberAnimation { duration: 140 }
-                                    }
+                                    radius: 13
+                                    color: plusMouse.containsMouse ? "#252938" : "transparent"
+                                    border.width: 1
+                                    border.color: plusMouse.containsMouse ? "#64748b" : "#32374c"
 
                                     Text {
                                         anchors.centerIn: parent
                                         text: "+"
-                                        font.pixelSize: 20
-                                        font.weight: Font.Normal
-                                        color: "#ffffff"
+                                        font.pixelSize: 16
+                                        font.family: "Noto Sans"
+                                        color: plusMouse.containsMouse ? "#ffffff" : "#cbd5e1"
                                         y: -1
                                     }
                                 }
@@ -1132,6 +1239,11 @@ ShellRoot {
                                     hoverEnabled: true
                                     cursorShape: Qt.PointingHandCursor
                                     onClicked: {
+                                        if (root.currentStatus === "listening") {
+                                            if (cmdRunner.running) cmdRunner.running = false;
+                                            cmdRunner.commandList = [root.assistantBin, "--stop"];
+                                            cmdRunner.running = true;
+                                        }
                                         root.isTextMode = true;
                                         textInput.forceActiveFocus();
                                         root.requestWindowFocus();
@@ -1142,37 +1254,39 @@ ShellRoot {
                     }
 
                     // ==========================================================
-                    // VIEW 2: EXPANDED TEXT INPUT MODE
+                    // VIEW 2: COMPACT TEXT INPUT MODE (500x94)
                     // ==========================================================
                     Item {
                         id: textModeView
                         anchors.fill: parent
-                        anchors.margins: 14
-                        visible: root.isTextMode
+                        anchors.leftMargin: 14
+                        anchors.rightMargin: 12
+                        anchors.topMargin: 10
+                        anchors.bottomMargin: 10
+                        visible: opacity > 0.01
                         opacity: root.isTextMode ? 1.0 : 0.0
 
                         Behavior on opacity {
-                            NumberAnimation { duration: 200 }
+                            NumberAnimation { duration: 150; easing.type: Easing.OutCubic }
                         }
 
                         ColumnLayout {
                             anchors.fill: parent
-                            spacing: 8
+                            spacing: 6
 
-                            // --- Top: Text Input Field ---
                             Item {
                                 Layout.fillWidth: true
-                                Layout.preferredHeight: 44
+                                Layout.fillHeight: true
 
                                 TextInput {
                                     id: textInput
                                     anchors.fill: parent
-                                    anchors.leftMargin: 6
-                                    anchors.rightMargin: 6
-                                    anchors.topMargin: 4
-                                    color: "#f8fafc"
-                                    font.pixelSize: 16
-                                    font.weight: Font.Normal
+                                    anchors.leftMargin: 2
+                                    anchors.rightMargin: 2
+                                    verticalAlignment: TextInput.AlignVCenter
+                                    color: "#f1f5f9"
+                                    font.pixelSize: 14
+                                    font.family: "Noto Sans"
                                     selectionColor: "#3b82f6"
                                     cursorVisible: true
                                     focus: root.isTextMode
@@ -1189,10 +1303,12 @@ ShellRoot {
                                     }
 
                                     Text {
-                                        anchors.fill: parent
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        width: parent.width
                                         text: "Nhập câu hỏi hoặc yêu cầu..."
                                         color: "#64748b"
-                                        font.pixelSize: 16
+                                        font.pixelSize: 14
+                                        font.family: "Noto Sans"
                                         visible: !textInput.text && !textInput.inputMethodComposing
                                     }
 
@@ -1202,10 +1318,9 @@ ShellRoot {
                                                 autoCollapseTimer.stop();
                                                 hideTimer.stop();
                                             }
-                                        } else {
-                                            if (textInput.text.trim().length === 0 && !root.isLongAnswer) {
-                                                autoCollapseTimer.restart();
-                                            }
+                                        } else if (textInput.text.trim().length === 0 && !root.isLongAnswer) {
+                                            autoCollapseTimer.interval = 6000;
+                                            autoCollapseTimer.restart();
                                         }
                                     }
 
@@ -1217,6 +1332,7 @@ ShellRoot {
                                         } else {
                                             root.userIsTyping = false;
                                             if (root.currentStatus === "idle" || root.currentStatus === "listening") {
+                                                autoCollapseTimer.interval = 6000;
                                                 autoCollapseTimer.restart();
                                             }
                                         }
@@ -1229,9 +1345,7 @@ ShellRoot {
                                         }
                                     }
 
-                                    Keys.onEscapePressed: {
-                                        root.closeChat();
-                                    }
+                                    Keys.onEscapePressed: root.closeChat()
 
                                     Keys.onPressed: (event) => {
                                         if (event.key === Qt.Key_L && (event.modifiers & Qt.ControlModifier)) {
@@ -1242,39 +1356,41 @@ ShellRoot {
                                 }
                             }
 
-                            // --- Bottom Row: Badges & Send Button ---
                             RowLayout {
                                 Layout.fillWidth: true
-                                Layout.preferredHeight: 40
-                                spacing: 12
+                                Layout.preferredHeight: 30
+                                spacing: 8
 
-                                // 1. Badge "Suy luận sâu"
+                                // Nút bật/tắt Suy luận sâu
                                 Rectangle {
-                                    id: deepBadge
-                                    Layout.preferredHeight: 34
-                                    Layout.preferredWidth: deepContent.implicitWidth + 24
-                                    radius: 17
-                                    color: root.isDeepThinking ? "#312e81" : "#1f222e"
-                                    border.width: 1.4
-                                    border.color: root.isDeepThinking ? "#818cf8" : (deepMouse.containsMouse ? "#4b5563" : "#374151")
-                                    scale: deepMouse.pressed ? 0.95 : 1.0
+                                    Layout.preferredHeight: 28
+                                    Layout.preferredWidth: deepRow.implicitWidth + 18
+                                    radius: 14
+                                    color: root.isDeepThinking ? "#2e2a6e" : "#1c1f2b"
+                                    border.width: 1
+                                    border.color: root.isDeepThinking ? "#818cf8" : (deepMouse.containsMouse ? "#475569" : "#2a2f42")
+
+                                    Behavior on color { ColorAnimation { duration: 150 } }
 
                                     Row {
-                                        id: deepContent
+                                        id: deepRow
                                         anchors.centerIn: parent
-                                        spacing: 6
+                                        spacing: 5
 
-                                        Text {
-                                            text: "꩜"
-                                            font.pixelSize: 15
-                                            color: root.isDeepThinking ? "#a5b4fc" : "#9ca3af"
+                                        Rectangle {
+                                            width: 6
+                                            height: 6
+                                            radius: 3
+                                            anchors.verticalCenter: parent.verticalCenter
+                                            color: root.isDeepThinking ? "#a5b4fc" : "#64748b"
                                         }
 
                                         Text {
                                             text: "Suy luận sâu"
-                                            font.pixelSize: 13
+                                            font.pixelSize: 12
+                                            font.family: "Noto Sans"
                                             font.weight: root.isDeepThinking ? Font.Medium : Font.Normal
-                                            color: root.isDeepThinking ? "#e0e7ff" : "#d1d5db"
+                                            color: root.isDeepThinking ? "#e0e7ff" : "#94a3b8"
                                         }
                                     }
 
@@ -1283,25 +1399,37 @@ ShellRoot {
                                         anchors.fill: parent
                                         hoverEnabled: true
                                         cursorShape: Qt.PointingHandCursor
-                                        onClicked: {
-                                            root.isDeepThinking = !root.isDeepThinking;
-                                        }
+                                        onClicked: root.isDeepThinking = !root.isDeepThinking
                                     }
                                 }
 
-                                // 2. Quick Screenshot Button (Camera)
+                                // Chụp màn hình nhanh (vector)
                                 Rectangle {
-                                    Layout.preferredHeight: 34
-                                    Layout.preferredWidth: 36
-                                    radius: 17
-                                    color: snapMouse.containsMouse ? "#26ffffff" : "#1f222e"
-                                    border.width: 1.2
-                                    border.color: snapMouse.containsMouse ? "#6b7280" : "#374151"
+                                    Layout.preferredHeight: 28
+                                    Layout.preferredWidth: 28
+                                    radius: 14
+                                    color: snapMouse.containsMouse ? "#252938" : "#1c1f2b"
+                                    border.width: 1
+                                    border.color: snapMouse.containsMouse ? "#475569" : "#2a2f42"
 
-                                    Text {
+                                    Rectangle {
                                         anchors.centerIn: parent
-                                        text: "📷"
-                                        font.pixelSize: 15
+                                        width: 13
+                                        height: 10
+                                        radius: 2
+                                        color: "transparent"
+                                        border.width: 1.3
+                                        border.color: snapMouse.containsMouse ? "#e2e8f0" : "#94a3b8"
+
+                                        Rectangle {
+                                            anchors.centerIn: parent
+                                            width: 4
+                                            height: 4
+                                            radius: 2
+                                            color: "transparent"
+                                            border.width: 1.2
+                                            border.color: snapMouse.containsMouse ? "#e2e8f0" : "#94a3b8"
+                                        }
                                     }
 
                                     MouseArea {
@@ -1313,23 +1441,63 @@ ShellRoot {
                                     }
                                 }
 
-                                Item {
-                                    Layout.fillWidth: true
+                                // Đăng ký / cập nhật giọng chủ nhân (5 lần Alexa)
+                                Rectangle {
+                                    Layout.preferredHeight: 28
+                                    Layout.preferredWidth: enrollBtnRow.implicitWidth + 16
+                                    radius: 14
+                                    color: enrollBtnMouse.containsMouse
+                                        ? (root.ownerEnrolled ? "#16382b" : "#252938")
+                                        : (root.ownerEnrolled ? "#102820" : "#1c1f2b")
+                                    border.width: 1
+                                    border.color: root.ownerEnrolled ? "#10b981" : (enrollBtnMouse.containsMouse ? "#475569" : "#2a2f42")
+
+                                    Row {
+                                        id: enrollBtnRow
+                                        anchors.centerIn: parent
+                                        spacing: 5
+
+                                        Rectangle {
+                                            width: 6
+                                            height: 6
+                                            radius: 3
+                                            anchors.verticalCenter: parent.verticalCenter
+                                            color: root.ownerEnrolled ? "#34d399" : "#94a3b8"
+                                        }
+
+                                        Text {
+                                            text: root.ownerEnrolled ? "Giọng chủ nhân" : "Đăng ký giọng"
+                                            font.pixelSize: 12
+                                            font.family: "Noto Sans"
+                                            font.weight: root.ownerEnrolled ? Font.Medium : Font.Normal
+                                            color: root.ownerEnrolled ? "#a7f3d0" : "#94a3b8"
+                                        }
+                                    }
+
+                                    MouseArea {
+                                        id: enrollBtnMouse
+                                        anchors.fill: parent
+                                        hoverEnabled: true
+                                        cursorShape: Qt.PointingHandCursor
+                                        onClicked: root.startVoiceEnrollment()
+                                    }
                                 }
 
-                                // 3. Cancel / Collapse Button (✕)
+                                Item { Layout.fillWidth: true }
+
+                                // Đóng ô nhập
                                 Rectangle {
-                                    Layout.preferredWidth: 32
-                                    Layout.preferredHeight: 32
-                                    radius: 16
-                                    color: closeMouse.containsMouse ? "#26ffffff" : "transparent"
+                                    Layout.preferredWidth: 26
+                                    Layout.preferredHeight: 26
+                                    radius: 13
+                                    color: closeMouse.containsMouse ? "#252938" : "transparent"
 
                                     Text {
                                         anchors.centerIn: parent
                                         text: "✕"
-                                        font.pixelSize: 13
-                                        font.weight: Font.Bold
-                                        color: closeMouse.containsMouse ? "#ffffff" : "#64748b"
+                                        font.pixelSize: 12
+                                        font.family: "Noto Sans"
+                                        color: closeMouse.containsMouse ? "#f8fafc" : "#64748b"
                                     }
 
                                     MouseArea {
@@ -1337,41 +1505,35 @@ ShellRoot {
                                         anchors.fill: parent
                                         hoverEnabled: true
                                         cursorShape: Qt.PointingHandCursor
-                                        onClicked: {
-                                            root.closeChat();
-                                        }
+                                        onClicked: root.closeChat()
                                     }
                                 }
 
-                                // 4. Vibrant Blue Circular Send Button (↑)
+                                // Nút Gửi
                                 Rectangle {
                                     id: sendBtn
-                                    Layout.preferredWidth: 36
-                                    Layout.preferredHeight: 36
-                                    radius: 18
-                                    color: sendMouse.containsMouse ? "#1d4ed8" : "#2563eb"
-                                    scale: sendMouse.pressed ? 0.92 : 1.0
+                                    Layout.preferredWidth: 28
+                                    Layout.preferredHeight: 28
+                                    radius: 14
+                                    property bool canSend: textInput.text.trim().length > 0
+                                    color: canSend ? (sendMouse.containsMouse ? "#2563eb" : "#3b82f6") : "#1f2433"
 
-                                    Behavior on color {
-                                        ColorAnimation { duration: 150 }
-                                    }
-                                    Behavior on scale {
-                                        NumberAnimation { duration: 120 }
-                                    }
+                                    Behavior on color { ColorAnimation { duration: 150 } }
 
                                     Text {
                                         anchors.centerIn: parent
                                         text: "↑"
-                                        font.pixelSize: 20
+                                        font.pixelSize: 15
+                                        font.family: "Noto Sans"
                                         font.weight: Font.Bold
-                                        color: "#ffffff"
+                                        color: sendBtn.canSend ? "#ffffff" : "#64748b"
                                     }
 
                                     MouseArea {
                                         id: sendMouse
                                         anchors.fill: parent
                                         hoverEnabled: true
-                                        cursorShape: Qt.PointingHandCursor
+                                        cursorShape: sendBtn.canSend ? Qt.PointingHandCursor : Qt.ArrowCursor
                                         onClicked: {
                                             if (textInput.text.trim().length > 0) {
                                                 root.sendTextQuery(textInput.text, root.isDeepThinking);
@@ -1379,6 +1541,118 @@ ShellRoot {
                                             }
                                         }
                                     }
+                                }
+                            }
+                        }
+                    }
+
+                    // ==========================================================
+                    // VIEW 3: VOICE ENROLLMENT WIZARD (5 LẦN GỌI ALEXA)
+                    // ==========================================================
+                    Item {
+                        id: enrollView
+                        anchors.fill: parent
+                        anchors.leftMargin: 15
+                        anchors.rightMargin: 12
+                        anchors.topMargin: 10
+                        anchors.bottomMargin: 10
+                        visible: opacity > 0.01
+                        opacity: (!root.isTextMode && root.currentStatus === "enrolling") ? 1.0 : 0.0
+
+                        Behavior on opacity {
+                            NumberAnimation { duration: 150; easing.type: Easing.OutCubic }
+                        }
+
+                        ColumnLayout {
+                            anchors.fill: parent
+                            spacing: 4
+
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: 8
+
+                                Rectangle {
+                                    width: 8
+                                    height: 8
+                                    radius: 4
+                                    color: "#34d399"
+                                    Layout.alignment: Qt.AlignVCenter
+                                }
+
+                                Text {
+                                    Layout.fillWidth: true
+                                    text: root.statusText && root.statusText.length > 0 ? root.statusText : "Đăng ký giọng chủ nhân"
+                                    color: "#f8fafc"
+                                    font.pixelSize: 14
+                                    font.family: "Noto Sans"
+                                    font.weight: Font.Medium
+                                    elide: Text.ElideRight
+                                }
+
+                                Rectangle {
+                                    Layout.preferredWidth: 22
+                                    Layout.preferredHeight: 22
+                                    radius: 11
+                                    color: cancelEnrollMouse.containsMouse ? "#252938" : "transparent"
+
+                                    Text {
+                                        anchors.centerIn: parent
+                                        text: "✕"
+                                        font.pixelSize: 11
+                                        font.family: "Noto Sans"
+                                        color: cancelEnrollMouse.containsMouse ? "#f8fafc" : "#64748b"
+                                    }
+
+                                    MouseArea {
+                                        id: cancelEnrollMouse
+                                        anchors.fill: parent
+                                        hoverEnabled: true
+                                        cursorShape: Qt.PointingHandCursor
+                                        onClicked: root.cancelVoiceEnrollment()
+                                    }
+                                }
+                            }
+
+                            Text {
+                                Layout.fillWidth: true
+                                text: root.subText && root.subText.length > 0 ? root.subText : "Hãy gọi 'Alexa' rõ ràng ở khoảng cách ngồi bình thường"
+                                color: "#94a3b8"
+                                font.pixelSize: 12
+                                font.family: "Noto Sans"
+                                elide: Text.ElideRight
+                            }
+
+                            RowLayout {
+                                Layout.fillWidth: true
+                                Layout.topMargin: 2
+                                spacing: 6
+
+                                Repeater {
+                                    model: Math.max(1, root.enrollTotal)
+
+                                    Rectangle {
+                                        required property int index
+                                        property bool isDone: index < (root.enrollStep - 1)
+                                        property bool isActive: index === (root.enrollStep - 1)
+
+                                        Layout.fillWidth: true
+                                        Layout.preferredHeight: 6
+                                        radius: 3
+                                        color: isDone ? "#10b981" : (isActive ? "#34d399" : "#252a3a")
+                                        opacity: isActive ? 0.92 : (isDone ? 1.0 : 0.65)
+
+                                        Behavior on color {
+                                            ColorAnimation { duration: 180 }
+                                        }
+                                    }
+                                }
+
+                                Text {
+                                    text: Math.min(root.enrollTotal, Math.max(0, root.enrollStep - 1)) + "/" + root.enrollTotal
+                                    color: "#a7f3d0"
+                                    font.pixelSize: 11
+                                    font.family: "Noto Sans"
+                                    font.weight: Font.Medium
                                 }
                             }
                         }

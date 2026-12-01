@@ -18,10 +18,10 @@ impl Default for OpenWakeWordConfig {
         let base_threshold = std::env::var("AI_ASSISTANT_WAKE_THRESHOLD")
             .ok()
             .and_then(|v| v.parse::<f32>().ok())
-            .unwrap_or(0.35);
+            .unwrap_or(0.18);
         Self {
             base_threshold,
-            music_boost: 0.05,
+            music_boost: 0.12,
             patience_frames: 1,
             cooldown_secs: 1.5,
         }
@@ -281,6 +281,10 @@ impl OpenWakeWordDetector {
         self.gate.cancel_cooldown();
     }
 
+    pub fn base_threshold(&self) -> f32 {
+        self.gate.active_threshold(false)
+    }
+
     /// Đưa vào đúng 1280 mẫu f32 [-1.0, 1.0] (80ms @ 16kHz)
     pub fn process_frame(
         &mut self,
@@ -298,11 +302,15 @@ impl OpenWakeWordDetector {
 
         let active_threshold = self.gate.active_threshold(is_music_playing);
 
-        // 1. Chuyển sang thang int16 float [-32768, 32767] + ghép 480 mẫu gối đầu
+        // 1. Khuếch đại tuyến tính nhẹ 1.6x (soft-clip tanh khi gần đỉnh) để bắt giọng gọi nhỏ/xa,
+        // rồi chuyển sang thang int16 float [-32768, 32767] + ghép 480 mẫu gối đầu.
+        const WAKE_INPUT_GAIN: f32 = 1.6;
         let mut raw_1760 = Vec::with_capacity(Self::OVERLAP_SAMPLES + Self::FRAME_SAMPLES);
         raw_1760.extend_from_slice(&self.prev_raw);
         for &s in frame_1280 {
-            raw_1760.push((s * 32767.0).clamp(-32768.0, 32767.0));
+            let amp = s * WAKE_INPUT_GAIN;
+            let clean = if amp.abs() > 0.90 { amp.tanh() } else { amp };
+            raw_1760.push((clean * 32767.0).clamp(-32768.0, 32767.0));
         }
         let tail_start = raw_1760.len() - Self::OVERLAP_SAMPLES;
         self.prev_raw.copy_from_slice(&raw_1760[tail_start..]);
@@ -475,6 +483,9 @@ mod tests {
             gate.evaluate(&[(WakeWordType::Alexa, 0.45)], false),
             Some((WakeWordType::Alexa, 0.45))
         );
+
+        let def = OpenWakeWordConfig::default();
+        assert!(def.base_threshold <= 0.20, "Default threshold should be sensitive (<= 0.20)");
     }
 
     #[test]

@@ -1,42 +1,268 @@
 use super::context::AppContext;
 use std::io::{self, Write};
 use std::time::Instant;
-use voice_ai::audio::{detect_wake_word, AudioRecorder, SileroVad};
+use voice_ai::audio::{
+    detect_wake_word, extract_voiced_speech_i16, AudioRecorder, SileroVad, VerifyOutcome,
+};
 use voice_ai::core::nlu::fast_path_nlu;
+use voice_ai::core::nlu::router::is_sensitive_voice_command;
 use voice_ai::core::state::AssistantState;
 use voice_ai::speech::{play_chime, ChimeType, SentenceStreamSplitter};
 
+/// Bật chế độ trò chuyện liên tục sau khi trợ lý trả lời xong (mặc định bật; tắt qua `AI_ASSISTANT_CONTINUOUS_CHAT=0`).
+pub fn is_continuous_chat_enabled() -> bool {
+    std::env::var("AI_ASSISTANT_CONTINUOUS_CHAT")
+        .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+        .unwrap_or(true)
+}
+
+fn followup_wait_secs() -> f32 {
+    std::env::var("AI_ASSISTANT_FOLLOWUP_SECS")
+        .ok()
+        .and_then(|v| v.parse::<f32>().ok())
+        .map(|s| s.clamp(2.0, 15.0))
+        .unwrap_or(5.5)
+}
+
+fn max_continuous_turns() -> usize {
+    std::env::var("AI_ASSISTANT_CONTINUOUS_MAX_TURNS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .map(|n| n.clamp(1, 30))
+        .unwrap_or(8)
+}
+
+pub fn should_end_session_after_command(query: &str) -> bool {
+    let t = query.to_lowercase();
+    voice_ai::tools::system::has_pending_sleep()
+        || voice_ai::audio::has_pending_voice_enrollment()
+        || t.contains("khóa màn hình")
+        || t.contains("khoá màn hình")
+        || t.contains("lock screen")
+}
+
+/// Giải phóng Audio Focus và thực thi khóa màn hình + sleep nếu lượt nói vừa rồi có yêu cầu.
+pub async fn finalize_audio_and_power(
+    ctx: &AppContext,
+    focus_guard: voice_ai::tools::system::AssistantAudioFocusGuard,
+) {
+    let interrupted = ctx.state_manager.is_interrupted()
+        || ctx.state_manager.has_manual_trigger()
+        || ctx.state_manager.has_enroll_trigger();
+    if voice_ai::tools::system::take_pending_sleep(interrupted) {
+        // Giữ media ở trạng thái tạm dừng khi máy đi ngủ thay vì tự bật lại nhạc
+        voice_ai::tools::system::media_pause();
+        drop(focus_guard);
+        tokio::time::sleep(tokio::time::Duration::from_millis(220)).await;
+        let started_at = Instant::now();
+        let _ = tokio::task::spawn_blocking(voice_ai::tools::system::lock_and_sleep_now).await;
+        // Khi máy vừa tỉnh dậy từ suspend, ép lại mức gain sạch của micro đề phòng codec reset
+        if started_at.elapsed() >= std::time::Duration::from_secs(2) {
+            std::thread::spawn(crate::platform::ensure_mic_levels);
+        }
+    } else {
+        drop(focus_guard);
+    }
+}
+
 pub fn is_exit_phrase(text: &str) -> bool {
-    let t = text.to_lowercase();
-    let t = t.trim().trim_end_matches(['.', '!', '?']);
-    let exits = [
+    let mut t = text
+        .to_lowercase()
+        .trim()
+        .trim_end_matches(['.', '!', '?', ','])
+        .trim()
+        .to_string();
+    if t.is_empty() {
+        return false;
+    }
+
+    for suffix in [" nhé", " nha", " ạ", " đi", " nhé bạn"] {
+        if let Some(stripped) = t.strip_suffix(suffix) {
+            t = stripped.trim().to_string();
+        }
+    }
+
+    let contains_exits = [
         "tạm biệt",
-        "kết thúc",
-        "dừng lại",
         "dừng cuộc trò chuyện",
+        "dừng trò chuyện",
         "tắt trợ lý",
         "đóng trợ lý",
         "thôi im",
-        "im lặng",
         "hẹn gặp lại",
-        "tạm biệt nhé",
+        "không cần nữa",
+        "thôi đủ rồi",
+        "ngừng nghe",
     ];
-    exits
+    if contains_exits.iter().any(|&e| t.contains(e)) {
+        return true;
+    }
+
+    let edge_exits = ["kết thúc", "dừng lại", "im lặng"];
+    if edge_exits
         .iter()
         .any(|&e| t == e || t.starts_with(e) || t.ends_with(e))
+    {
+        return true;
+    }
+
+    // Các câu kết thúc lịch sự ngắn chỉ khớp nguyên câu để không nuốt nhầm lệnh kiểu "cảm ơn bạn mở youtube"
+    let exact_closings = [
+        "cảm ơn",
+        "cảm ơn bạn",
+        "cảm ơn trợ lý",
+        "xong rồi",
+        "thôi",
+        "được rồi",
+        "ok rồi",
+        "thế thôi",
+        "bye",
+        "bye bye",
+    ];
+    exact_closings.iter().any(|&c| t == c)
 }
 
-pub async fn capture_and_handle_followup(
+enum TurnListenOutcome {
+    Command { text: String, voiced: Vec<f32> },
+    VoiceRejected,
+    SilentOrEmpty,
+    Interrupted,
+    Error,
+}
+
+async fn finish_idle_if_needed(ctx: &AppContext, update_ui: bool) {
+    if update_ui
+        && !ctx.state_manager.has_manual_trigger()
+        && !ctx.state_manager.has_enroll_trigger()
+        && !ctx.tts.is_speaking()
+    {
+        ctx.state_manager.set_state(AssistantState::Idle, None).await;
+    }
+}
+
+pub fn evaluate_mic_entrance_outcome(
+    outcome: VerifyOutcome,
+    stage1_score: Option<f32>,
+    label: &str,
+    allow_short_one_breath: bool,
+) -> bool {
+    match outcome {
+        VerifyOutcome::Accepted {
+            score, threshold, ..
+        } => {
+            println!(
+                "🔐 [Owner Voice]: Khớp giọng '{}' (score={:.3} >= {:.3}).",
+                label, score, threshold
+            );
+            true
+        }
+        VerifyOutcome::NotEnrolled => {
+            println!(
+                "🔒 [Owner Voice]: Chưa đăng ký giọng chủ nhân — khóa mở hội thoại '{}'.",
+                label
+            );
+            false
+        }
+        VerifyOutcome::Rejected { score, threshold } => {
+            println!(
+                "🚫 [Owner Voice]: Từ chối '{}' — không khớp giọng chủ nhân (score={:.3} < {:.3}).",
+                label, score, threshold
+            );
+            false
+        }
+        VerifyOutcome::AudioError(err) => {
+            if allow_short_one_breath && stage1_score.is_some() {
+                println!(
+                    "ℹ️ [Owner Voice]: One-Breath đuôi ngắn ({}), tiếp tục theo 'Alexa' vừa xác thực.",
+                    err
+                );
+                true
+            } else {
+                println!(
+                    "🚫 [Owner Voice]: Chưa đủ dữ liệu giọng rõ để xác minh '{}' ({}).",
+                    label, err
+                );
+                false
+            }
+        }
+    }
+}
+
+/// Kiểm tra giọng nói tại cửa vào micro trước khi chạy STT hoặc mở hội thoại AI (fail-closed).
+pub fn verify_mic_entrance_speech(
+    ctx: &AppContext,
+    voiced_samples: &[f32],
+    stage1_score: Option<f32>,
+    label: &str,
+    allow_short_one_breath: bool,
+) -> bool {
+    let outcome = {
+        let mut mgr = ctx.owner_voice.lock().unwrap();
+        mgr.verify_voiced_f32(voiced_samples, true, stage1_score)
+    };
+    evaluate_mic_entrance_outcome(outcome, stage1_score, label, allow_short_one_breath)
+}
+
+async fn notify_voice_mismatch_and_close(ctx: &AppContext, update_ui: bool) {
+    if update_ui {
+        ctx.state_manager
+            .set_state_full(
+                AssistantState::Speaking,
+                Some("Giọng không khớp".to_string()),
+                None,
+            )
+            .await;
+        tokio::time::sleep(tokio::time::Duration::from_millis(1050)).await;
+    }
+    finish_idle_if_needed(ctx, update_ui).await;
+}
+
+async fn speak_ui_line(ctx: &AppContext, text: &str, update_ui: bool) {
+    println!("🤖 Trợ lý: {}", text);
+    if update_ui {
+        ctx.state_manager
+            .set_state_full(AssistantState::Speaking, Some(text.to_string()), None)
+            .await;
+    }
+    if ctx.tts.is_available() && !text.is_empty() {
+        let tts_bg = ctx.tts.clone();
+        let line_bg = text.to_string();
+        let mgr_bg = if update_ui {
+            Some(ctx.state_manager.clone())
+        } else {
+            None
+        };
+        let _ = tokio::task::spawn_blocking(move || tts_bg.speak(&line_bg, mgr_bg.as_ref())).await;
+    }
+}
+
+async fn listen_and_transcribe_turn(
     ctx: &AppContext,
     source_label: &str,
     mut silero_vad: Option<&mut SileroVad>,
     allow_one_breath: bool,
-) {
+    wait_secs: f32,
+    is_followup_turn: bool,
+    stage1_score: Option<f32>,
+) -> TurnListenOutcome {
+    if is_followup_turn {
+        // Chờ ngắn để dư âm loa từ câu trả lời trước tắt hẳn rồi mới mở lại micro
+        tokio::time::sleep(tokio::time::Duration::from_millis(280)).await;
+        if ctx.state_manager.is_interrupted() {
+            return TurnListenOutcome::Interrupted;
+        }
+        if let Some(vad) = silero_vad.as_deref_mut() {
+            vad.reset();
+        }
+        ctx.recorder.flush();
+    }
+
     let mut one_breath_seed: Vec<Vec<f32>> = Vec::new();
     let mut is_one_breath = false;
 
-    // 1. Dò nhanh One-Breath mặc định (có thể tắt bằng AI_ASSISTANT_ONE_BREATH=0)
+    // 1. Dò nhanh One-Breath mặc định ở lượt đầu sau Wake Word (tắt qua `AI_ASSISTANT_ONE_BREATH=0`)
     let one_breath_enabled = allow_one_breath
+        && !is_followup_turn
         && std::env::var("AI_ASSISTANT_ONE_BREATH")
             .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
             .unwrap_or(true);
@@ -47,10 +273,7 @@ pub async fn capture_and_handle_followup(
 
             for i in 0..PROBE_FRAMES {
                 if ctx.state_manager.is_interrupted() {
-                    if !ctx.state_manager.has_manual_trigger() {
-                        ctx.state_manager.set_state(AssistantState::Idle, None).await;
-                    }
-                    return;
+                    return TurnListenOutcome::Interrupted;
                 }
                 let mut f = vec![0.0f32; SileroVad::CHUNK_SAMPLES];
                 match ctx.recorder.read_frame_f32(&mut f, Some(&ctx.state_manager)) {
@@ -83,25 +306,31 @@ pub async fn capture_and_handle_followup(
             )
             .await;
     } else {
-        println!("\n🔔 [{}] Đang lắng nghe câu lệnh tiếp theo...", source_label);
+        let label = if is_followup_turn && voice_ai::tools::files::has_pending_delete() {
+            "Chờ duyệt xóa (nói 'Duyệt xóa' / 'Hủy xóa')..."
+        } else if is_followup_turn {
+            "Đang nghe tiếp (nói để hỏi tiếp)..."
+        } else {
+            "Đang lắng nghe..."
+        };
+        if is_followup_turn {
+            println!("\n💬 [{}]: Đang chờ câu hỏi tiếp theo...", source_label);
+        } else {
+            println!("\n🔔 [{}] Đang lắng nghe câu lệnh tiếp theo...", source_label);
+        }
         ctx.state_manager
-            .set_state_full(
-                AssistantState::Listening,
-                Some("Đang lắng nghe...".to_string()),
-                None,
-            )
+            .set_state_full(AssistantState::Listening, Some(label.to_string()), None)
             .await;
 
         play_chime(ChimeType::Wake);
-        tokio::time::sleep(tokio::time::Duration::from_millis(80)).await;
+        // Chime dài ~200ms: ở lượt tiếp nối chờ xả sạch tiếng chime trước khi mở VAD
+        let chime_flush_ms = if is_followup_turn { 220 } else { 80 };
+        tokio::time::sleep(tokio::time::Duration::from_millis(chime_flush_ms)).await;
         ctx.recorder.flush();
     }
 
     if ctx.state_manager.is_interrupted() {
-        if !ctx.state_manager.has_manual_trigger() {
-            ctx.state_manager.set_state(AssistantState::Idle, None).await;
-        }
-        return;
+        return TurnListenOutcome::Interrupted;
     }
 
     let followup_res = if let Some(vad) = silero_vad.as_deref_mut() {
@@ -117,29 +346,38 @@ pub async fn capture_and_handle_followup(
                 .map_err(|e| e.to_string())
         } else {
             ctx.recorder
-                .record_command_with_silero(vad, 6.0, 12.0, Some(&ctx.state_manager))
+                .record_command_with_silero(vad, wait_secs, 12.0, Some(&ctx.state_manager))
                 .map_err(|e| e.to_string())
         }
     } else {
         ctx.recorder
-            .record(8.0, Some(&ctx.state_manager))
+            .record(wait_secs.min(8.0), Some(&ctx.state_manager))
             .map_err(|e| e.to_string())
     };
 
     match followup_res {
         Ok(followup_samples) => {
             if ctx.state_manager.is_interrupted() {
-                if !ctx.state_manager.has_manual_trigger() {
-                    ctx.state_manager.set_state(AssistantState::Idle, None).await;
-                }
-                return;
+                return TurnListenOutcome::Interrupted;
             }
             if followup_samples.len() < 3200 {
-                println!("⚠️ [VAD]: Không phát hiện giọng nói người dùng (đoạn âm thanh quá ngắn hoặc im lặng).");
-                if !ctx.state_manager.has_manual_trigger() {
-                    ctx.state_manager.set_state(AssistantState::Idle, None).await;
+                if is_followup_turn {
+                    println!("💬 [Hội thoại]: Không có câu hỏi tiếp theo, kết thúc phiên trò chuyện.");
+                } else {
+                    println!("⚠️ [VAD]: Không phát hiện giọng nói người dùng (đoạn âm thanh quá ngắn hoặc im lặng).");
                 }
-                return;
+                return TurnListenOutcome::SilentOrEmpty;
+            }
+
+            let voiced = extract_voiced_speech_i16(&followup_samples, silero_vad.as_deref_mut());
+            if !verify_mic_entrance_speech(
+                ctx,
+                &voiced,
+                stage1_score,
+                source_label,
+                is_one_breath,
+            ) {
+                return TurnListenOutcome::VoiceRejected;
             }
 
             ctx.state_manager
@@ -160,12 +398,11 @@ pub async fn capture_and_handle_followup(
                 followup_samples.len() as f32 / 16000.0
             );
 
-            let stt_res = ctx
+            match ctx
                 .whisper
                 .transcribe_samples(&followup_samples)
-                .map_err(|e| e.to_string());
-
-            match stt_res {
+                .map_err(|e| e.to_string())
+            {
                 Ok(followup_text) => {
                     let mut q = followup_text.trim().to_string();
                     // Nếu chế độ One-Breath còn dính tiền tố từ khóa (vd: "Alexa mở YouTube") -> cắt sạch
@@ -177,46 +414,171 @@ pub async fn capture_and_handle_followup(
 
                     if !q.is_empty() {
                         println!("👤 Bạn ({:.2?}): \"{}\"", stt_start.elapsed(), q);
-                        ctx.state_manager
-                            .set_state_full(
-                                AssistantState::Thinking,
-                                Some("Đang xử lý...".to_string()),
-                                Some(q.clone()),
-                            )
-                            .await;
-                        execute_voice_command(ctx, &q, true).await;
-                        return;
+                        TurnListenOutcome::Command { text: q, voiced }
                     } else {
                         println!(
                             "⚠️ [Whisper STT ({:.2?})]: Không nhận diện được chữ nào (kết quả rỗng hoặc lọc nhiễu).",
                             stt_start.elapsed()
                         );
-                        play_chime(ChimeType::Error);
+                        if !is_followup_turn {
+                            play_chime(ChimeType::Error);
+                        }
+                        TurnListenOutcome::SilentOrEmpty
                     }
                 }
                 Err(e) => {
                     eprintln!("❌ [Whisper STT]: Lỗi nhận diện giọng nói: {}", e);
-                    play_chime(ChimeType::Error);
+                    if !is_followup_turn {
+                        play_chime(ChimeType::Error);
+                    }
+                    TurnListenOutcome::Error
                 }
-            }
-            if !ctx.state_manager.has_manual_trigger() {
-                ctx.state_manager.set_state(AssistantState::Idle, None).await;
             }
         }
         Err(err) => {
             eprintln!("❌ Lỗi thu âm tiếp nối: {}", err);
-            if !ctx.state_manager.has_manual_trigger() {
-                ctx.state_manager.set_state(AssistantState::Idle, None).await;
-            }
+            TurnListenOutcome::Error
         }
     }
 }
 
-pub async fn execute_voice_command(
+pub async fn run_followup_session(
+    ctx: &AppContext,
+    mut silero_vad: Option<&mut SileroVad>,
+    stage1_score: Option<f32>,
+) {
+    if !is_continuous_chat_enabled() {
+        finish_idle_if_needed(ctx, true).await;
+        return;
+    }
+
+    let wait_secs = followup_wait_secs();
+    let max_turns = max_continuous_turns();
+
+    for turn in 1..=max_turns {
+        if ctx.state_manager.is_interrupted() || ctx.state_manager.has_manual_trigger() {
+            break;
+        }
+
+        let turn_wait = if voice_ai::tools::files::has_pending_delete() {
+            wait_secs.max(15.0)
+        } else {
+            wait_secs
+        };
+        let label = format!("Hội thoại #{}", turn);
+        match listen_and_transcribe_turn(
+            ctx,
+            &label,
+            silero_vad.as_deref_mut(),
+            false,
+            turn_wait,
+            true,
+            stage1_score,
+        )
+        .await
+        {
+            TurnListenOutcome::Command { text: q, .. } => {
+                if is_exit_phrase(&q) {
+                    speak_ui_line(ctx, "Dạ vâng, khi nào cần bạn cứ gọi tôi nhé.", true).await;
+                    break;
+                }
+
+                let should_continue =
+                    execute_voice_command_session(ctx, &q, true, false).await;
+                if !should_continue || should_end_session_after_command(&q) {
+                    break;
+                }
+            }
+            TurnListenOutcome::VoiceRejected => {
+                notify_voice_mismatch_and_close(ctx, true).await;
+                return;
+            }
+            TurnListenOutcome::SilentOrEmpty
+            | TurnListenOutcome::Interrupted
+            | TurnListenOutcome::Error => break,
+        }
+    }
+
+    finish_idle_if_needed(ctx, true).await;
+}
+
+pub async fn capture_and_handle_followup(
+    ctx: &AppContext,
+    source_label: &str,
+    silero_vad: Option<&mut SileroVad>,
+    allow_one_breath: bool,
+) {
+    capture_and_handle_followup_with_stage1(ctx, source_label, silero_vad, allow_one_breath, None)
+        .await;
+}
+
+pub async fn capture_and_handle_followup_with_stage1(
+    ctx: &AppContext,
+    source_label: &str,
+    mut silero_vad: Option<&mut SileroVad>,
+    allow_one_breath: bool,
+    stage1_score: Option<f32>,
+) {
+    let audio_focus = voice_ai::tools::system::AssistantAudioFocusGuard::acquire(true);
+    match listen_and_transcribe_turn(
+        ctx,
+        source_label,
+        silero_vad.as_deref_mut(),
+        allow_one_breath,
+        6.0,
+        false,
+        stage1_score,
+    )
+    .await
+    {
+        TurnListenOutcome::Command { text: q, voiced } => {
+            if is_exit_phrase(&q) {
+                speak_ui_line(ctx, "Dạ vâng, khi nào cần bạn cứ gọi tôi nhé.", true).await;
+                finish_idle_if_needed(ctx, true).await;
+            } else {
+                let keep_alive =
+                    is_continuous_chat_enabled() && !should_end_session_after_command(&q);
+                let should_continue =
+                    execute_voice_command_session(ctx, &q, true, !keep_alive).await;
+                if should_continue && !is_sensitive_voice_command(&q) {
+                    if let Some(s1) = stage1_score {
+                        ctx.owner_voice
+                            .lock()
+                            .unwrap()
+                            .learn_owner_speech_f32(&voiced, s1);
+                    }
+                }
+                if keep_alive && should_continue && !should_end_session_after_command(&q) {
+                    run_followup_session(ctx, silero_vad, stage1_score).await;
+                } else {
+                    finish_idle_if_needed(ctx, true).await;
+                }
+            }
+        }
+        TurnListenOutcome::VoiceRejected => {
+            notify_voice_mismatch_and_close(ctx, true).await;
+        }
+        TurnListenOutcome::SilentOrEmpty
+        | TurnListenOutcome::Interrupted
+        | TurnListenOutcome::Error => {
+            finish_idle_if_needed(ctx, true).await;
+        }
+    }
+    finalize_audio_and_power(ctx, audio_focus).await;
+}
+
+pub async fn execute_voice_command(ctx: &AppContext, query: &str, update_ui: bool) {
+    let _ = execute_voice_command_session(ctx, query, update_ui, true).await;
+}
+
+pub async fn execute_voice_command_session(
     ctx: &AppContext,
     query: &str,
     update_ui: bool,
-) {
+    return_to_idle: bool,
+) -> bool {
+
+    let _ = voice_ai::tools::files::advance_user_turn();
     let start_nlu = Instant::now();
     let q_owned = query.to_string();
     let app_bg = ctx.app_index.clone();
@@ -226,12 +588,19 @@ pub async fn execute_voice_command(
             .unwrap_or((false, String::new()));
     let nlu_time = start_nlu.elapsed();
 
+    let enrolled_now = ctx.owner_voice.lock().unwrap().is_enrolled_active();
+    ctx.state_manager.set_owner_enrolled(enrolled_now);
+
     if handled {
         println!(
             "🤖 Trợ lý ({:.2} µs): {}",
             nlu_time.as_secs_f64() * 1_000_000.0,
             reply
         );
+        if !reply.is_empty() {
+            let mut hist = ctx.history.lock().unwrap();
+            hist.push_turn(query, &reply);
+        }
         if update_ui {
             ctx.state_manager
                 .set_state_full(
@@ -256,13 +625,12 @@ pub async fn execute_voice_command(
             .await;
         }
 
-        if update_ui {
-            if !ctx.state_manager.has_manual_trigger() {
-                ctx.state_manager.set_state(AssistantState::Idle, None).await;
-            }
+        if return_to_idle {
+            finish_idle_if_needed(ctx, update_ui).await;
         }
+        !(update_ui && ctx.state_manager.is_interrupted())
     } else {
-        execute_llm_query(ctx, query, false, update_ui, true).await;
+        execute_llm_query_with_idle(ctx, query, false, update_ui, true, return_to_idle).await
     }
 }
 
@@ -273,6 +641,18 @@ pub async fn execute_llm_query(
     update_ui: bool,
     speak: bool,
 ) {
+    let _ = voice_ai::tools::files::advance_user_turn();
+    let _ = execute_llm_query_with_idle(ctx, prompt, force_deep, update_ui, speak, true).await;
+}
+
+async fn execute_llm_query_with_idle(
+    ctx: &AppContext,
+    prompt: &str,
+    force_deep: bool,
+    update_ui: bool,
+    speak: bool,
+    return_to_idle: bool,
+) -> bool {
     let should_presearch = voice_ai::tools::web::needs_proactive_web_search(prompt);
     let route_fut = async {
         if let Some(ref m) = ctx.model_override {
@@ -303,6 +683,15 @@ pub async fn execute_llm_query(
         }
         tokio::join!(route_fut, voice_ai::tools::web::search_web_snippets(prompt))
     } else {
+        if update_ui {
+            ctx.state_manager
+                .set_state_full(
+                    AssistantState::Thinking,
+                    Some("Đang suy nghĩ...".to_string()),
+                    Some(prompt.to_string()),
+                )
+                .await;
+        }
         (route_fut.await, None)
     };
 
@@ -337,11 +726,17 @@ pub async fn execute_llm_query(
         let mut hist = ctx.history.lock().unwrap();
         hist.build_messages(voice_ai::ai::ollama::SYSTEM_PROMPT, &effective_prompt)
     };
-    let tools = voice_ai::ai::assistant_tool_definitions();
+    let tools = voice_ai::ai::contextual_tool_definitions(
+        prompt,
+        voice_ai::tools::files::has_pending_delete(),
+    );
     let low_prompt = prompt.to_lowercase();
     let might_need_local_tool = [
         "mở ", "bật ", "tắt ", "đóng ", "âm lượng", "độ sáng", "wifi", "bluetooth",
-        "hẹn giờ", "báo thức", "pin", "ram", "cpu", "chụp màn hình", "khóa màn hình",
+        "hẹn giờ", "báo thức", "pin", "ram", "cpu", "chụp màn hình", "khóa màn hình", "khóa máy",
+        "tắt máy", "ngủ", "sleep", "suspend", "lock",
+        "file", "tệp", "tập tin", "thư mục", "tài liệu", "tìm ", "đọc ", "tạo ", "sửa ",
+        "đổi tên", "xóa ", "duyệt", "hủy", "giọng", "tốc độ đọc", "tốc độ nói",
     ]
     .iter()
     .any(|&kw| low_prompt.contains(kw));
@@ -369,13 +764,22 @@ pub async fn execute_llm_query(
         let mgr_ui = ctx.state_manager.clone();
         let q_ui = prompt.to_string();
         Some(tokio::spawn(async move {
-            while let Some(text_snap) = ui_rx.recv().await {
+            let mut last_sent = String::new();
+            while let Some(mut text_snap) = ui_rx.recv().await {
+                while let Ok(newer) = ui_rx.try_recv() {
+                    text_snap = newer;
+                }
                 if mgr_ui.is_interrupted() {
                     break;
                 }
+                if text_snap == last_sent {
+                    continue;
+                }
+                last_sent = text_snap.clone();
                 mgr_ui
                     .set_state_full(AssistantState::Speaking, Some(text_snap), Some(q_ui.clone()))
                     .await;
+                tokio::time::sleep(tokio::time::Duration::from_millis(55)).await;
             }
         }))
     } else {
@@ -386,6 +790,8 @@ pub async fn execute_llm_query(
     let mut visible_acc = String::new();
     let mut raw_reply_acc = String::new();
     let mut stream_res: Result<(), String> = Ok(());
+    let mut last_ui_push = Instant::now() - std::time::Duration::from_millis(120);
+    let mut last_ui_len: usize = 0;
     let was_cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     const MAX_TOOL_ROUNDS: usize = 3;
 
@@ -406,12 +812,16 @@ pub async fn execute_llm_query(
         } else {
             false
         };
+        let mut round_options = options.clone();
+        if round == 0 && allow_tools_this_round && !force_deep {
+            round_options.temperature = Some(0.1);
+        }
 
         let turn_res = llm_client
             .chat_turn_with_tools(
                 Some(&target_model),
                 &messages,
-                Some(options.clone()),
+                Some(round_options),
                 if allow_tools_this_round {
                     Some(&tools)
                 } else {
@@ -430,6 +840,7 @@ pub async fn execute_llm_query(
                     let _ = io::stdout().flush();
 
                     let ready_sentences = splitter.push(chunk);
+                    let sentence_finished = !ready_sentences.is_empty();
                     for sent in ready_sentences {
                         if !visible_acc.is_empty() {
                             visible_acc.push(' ');
@@ -439,9 +850,26 @@ pub async fn execute_llm_query(
                         if let Some(ref tx) = tts_tx_opt {
                             let _ = tx.send(sent);
                         }
+                    }
 
-                        if update_ui {
-                            let _ = ui_tx.send(visible_acc.clone());
+                    if update_ui {
+                        let pending = splitter.pending_visible().trim_start();
+                        let total_len = visible_acc.len() + pending.len();
+                        if total_len > 0
+                            && (sentence_finished
+                                || (total_len != last_ui_len
+                                    && last_ui_push.elapsed().as_millis() >= 65))
+                        {
+                            let mut snap = visible_acc.clone();
+                            if !pending.is_empty() {
+                                if !snap.is_empty() {
+                                    snap.push(' ');
+                                }
+                                snap.push_str(pending);
+                            }
+                            last_ui_len = total_len;
+                            last_ui_push = Instant::now();
+                            let _ = ui_tx.send(snap);
                         }
                     }
                 },
@@ -550,7 +978,7 @@ pub async fn execute_llm_query(
                 if let Some(handle) = tts_handle {
                     let _ = handle.await;
                 }
-                return;
+                return false;
             }
 
             let (_thought, mut clean_reply) = voice_ai::ai::filter_thinking_content(&raw_reply_acc);
@@ -583,11 +1011,11 @@ pub async fn execute_llm_query(
                 let _ = handle.await;
             }
 
-            if update_ui {
-                if !ctx.state_manager.has_manual_trigger() {
-                    ctx.state_manager.set_state(AssistantState::Idle, None).await;
-                }
+            let interrupted = update_ui && ctx.state_manager.is_interrupted();
+            if return_to_idle || interrupted {
+                finish_idle_if_needed(ctx, update_ui).await;
             }
+            !interrupted
         }
         Err(err_msg) => {
             if let Some(handle) = tts_handle {
@@ -613,11 +1041,90 @@ pub async fn execute_llm_query(
                 })
                 .await;
             }
-            if update_ui {
-                if !ctx.state_manager.has_manual_trigger() {
-                    ctx.state_manager.set_state(AssistantState::Idle, None).await;
-                }
-            }
+            finish_idle_if_needed(ctx, update_ui).await;
+            false
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_exit_phrase_detection() {
+        assert!(is_exit_phrase("Tạm biệt."));
+        assert!(is_exit_phrase("Thôi dừng cuộc trò chuyện nhé"));
+        assert!(is_exit_phrase("Cảm ơn nhé!"));
+        assert!(is_exit_phrase("xong rồi"));
+        assert!(!is_exit_phrase("Cảm ơn bạn mở YouTube giúp tôi"));
+        assert!(!is_exit_phrase("Thời tiết Hà Nội hôm nay"));
+    }
+
+    #[test]
+    fn test_should_end_session_after_lock_command() {
+        voice_ai::tools::system::cancel_pending_sleep();
+        assert!(should_end_session_after_command("khóa màn hình đi"));
+        assert!(should_end_session_after_command("Lock screen"));
+        assert!(!should_end_session_after_command("Kiểm tra pin hiện tại"));
+
+        voice_ai::tools::system::request_lock_and_sleep();
+        assert!(should_end_session_after_command("tắt máy đi"));
+        assert!(should_end_session_after_command("khuya rồi cho máy nghỉ"));
+        voice_ai::tools::system::cancel_pending_sleep();
+    }
+
+    #[test]
+    fn test_mic_entrance_fail_closed_gatekeeper() {
+        // Chưa đăng ký giọng -> luôn từ chối kể cả One-Breath hay kích hoạt tay
+        assert!(!evaluate_mic_entrance_outcome(
+            VerifyOutcome::NotEnrolled,
+            Some(0.75),
+            "Wake",
+            true
+        ));
+        assert!(!evaluate_mic_entrance_outcome(
+            VerifyOutcome::NotEnrolled,
+            None,
+            "Manual Trigger",
+            false
+        ));
+
+        // Sai giọng -> luôn từ chối
+        assert!(!evaluate_mic_entrance_outcome(
+            VerifyOutcome::Rejected {
+                score: 0.21,
+                threshold: 0.46
+            },
+            Some(0.75),
+            "Followup",
+            true
+        ));
+
+        // Đuôi quá ngắn chỉ được bỏ qua riêng khi nối liền 1 hơi ngay sau 'Alexa' đã xác thực
+        assert!(!evaluate_mic_entrance_outcome(
+            VerifyOutcome::AudioError("too short".into()),
+            None,
+            "Manual Trigger",
+            false
+        ));
+        assert!(evaluate_mic_entrance_outcome(
+            VerifyOutcome::AudioError("too short".into()),
+            Some(0.70),
+            "One-Breath",
+            true
+        ));
+
+        // Đúng giọng -> cho phép vào AI
+        assert!(evaluate_mic_entrance_outcome(
+            VerifyOutcome::Accepted {
+                score: 0.65,
+                threshold: 0.46,
+                adapted: false
+            },
+            None,
+            "Manual Trigger",
+            false
+        ));
     }
 }

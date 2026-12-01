@@ -34,7 +34,7 @@ static MARKDOWN_CODE_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 static MARKDOWN_SYMBOLS_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"[#*_~>]").unwrap()
+    Regex::new(r"[#*_~>|]|-{3,}").unwrap()
 });
 
 static PERCENT_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -56,6 +56,37 @@ static MEM_GB_RE: LazyLock<Regex> = LazyLock::new(|| {
 static MEM_MB_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)(\d+(?:\.\d+)?)\s*MB\b").unwrap()
 });
+
+static MEM_KB_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(\d+(?:\.\d+)?)\s*KB\b").unwrap()
+});
+
+static MEM_TB_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(\d+(?:\.\d+)?)\s*TB\b").unwrap()
+});
+
+static MS_UNIT_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(\d+(?:\.\d+)?)\s*ms\b").unwrap()
+});
+
+static MBPS_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(\d+(?:\.\d+)?)\s*Mbps\b").unwrap()
+});
+
+static UNIX_PATH_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"/(?:home|tmp|usr|var|etc|opt|mnt|media)(?:/[^\s/;,()"']+(?: [^\s/;,()"']+){0,2})*(?:/[^\s/;,()"']+(?: [^\s/;,()"']+){0,2}\.[A-Za-z0-9]{1,5}\b|/[^\s/;,()"']+)?"#,
+    )
+    .unwrap()
+});
+
+static GITHUB_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\bGitHub\b").unwrap());
+static GIT_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\bGit\b").unwrap());
+static DOCKER_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\bDocker\b").unwrap());
+static OLLAMA_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\bOllama\b").unwrap());
+static VRAM_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\bVRAM\b").unwrap());
+// Chỉ chuyển "AI" viết hoa để không ảnh hưởng từ tiếng Việt "ai" (vd: "do ai tạo ra")
+static AI_ACRONYM_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bAI\b").unwrap());
 
 static DECIMAL_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(\d+)\.(\d+)").unwrap()
@@ -96,6 +127,28 @@ pub fn sanitize_text_for_voice(text: &str) -> String {
     // Xóa CJK và emoji
     t = CJK_EMOJI_RE.replace_all(&t, "").to_string();
 
+    // Đường dẫn Linux dài: đọc tên mục/tệp cuối thay vì đánh vần từng dấu gạch chéo
+    t = UNIX_PATH_RE
+        .replace_all(&t, |caps: &regex::Captures| {
+            let path_str = caps.get(0).map(|m| m.as_str()).unwrap_or("");
+            let parts: Vec<&str> = path_str
+                .split('/')
+                .filter(|s| !s.is_empty())
+                .collect();
+            let readable: Vec<&str> = if parts.len() >= 3 && parts[0] == "home" {
+                parts[2..].to_vec()
+            } else {
+                parts
+            };
+            let tail: Vec<&str> = if readable.len() > 2 {
+                readable[readable.len() - 2..].to_vec()
+            } else {
+                readable
+            };
+            tail.join(", ").replace('_', " ")
+        })
+        .to_string();
+
     // Xóa URL
     t = URL_RE.replace_all(&t, "").to_string();
 
@@ -110,12 +163,24 @@ pub fn sanitize_text_for_voice(text: &str) -> String {
     t = TEMP_RE.replace_all(&t, "$1 độ C").to_string();
     t = TIME_COLON_RE.replace_all(&t, "$1 giờ $2 phút").to_string();
 
-    // RAM / Bộ nhớ
+    // Đơn vị dung lượng & mạng
     t = MEM_GB_RE.replace_all(&t, "$1 ghi ga").to_string();
     t = MEM_MB_RE.replace_all(&t, "$1 mê ga").to_string();
+    t = MEM_KB_RE.replace_all(&t, "$1 ki lô bai").to_string();
+    t = MEM_TB_RE.replace_all(&t, "$1 tê ra bai").to_string();
+    t = MBPS_RE.replace_all(&t, "$1 mê ga bít trên giây").to_string();
+    t = MS_UNIT_RE.replace_all(&t, "$1 mi li giây").to_string();
 
     // Số thập phân
     t = DECIMAL_RE.replace_all(&t, "$1 phẩy $2").to_string();
+
+    // Phiên âm tự nhiên một số từ công nghệ mà eSpeak tiếng Việt hay đánh vần sai
+    t = GITHUB_RE.replace_all(&t, "Gít Hắp").to_string();
+    t = GIT_RE.replace_all(&t, "Gít").to_string();
+    t = DOCKER_RE.replace_all(&t, "Đóc cơ").to_string();
+    t = OLLAMA_RE.replace_all(&t, "Ô la ma").to_string();
+    t = VRAM_RE.replace_all(&t, "vi ram").to_string();
+    t = AI_ACRONYM_RE.replace_all(&t, "ây ai").to_string();
 
     // Dấu ngoặc
     t = BRACKETS_RE.replace_all(&t, ", ").to_string();
@@ -145,6 +210,11 @@ impl SentenceStreamSplitter {
         self.raw_pending.push_str(chunk);
         self.consume_think_tags();
         self.extract_ready_sentences()
+    }
+
+    /// Trả về phần văn bản hiển thị đang stream dở (đã lọc sạch thẻ `<think>...</think>`).
+    pub fn pending_visible(&self) -> &str {
+        &self.visible_buf
     }
 
     pub fn flush(&mut self) -> Vec<String> {
@@ -269,6 +339,7 @@ mod tests {
             "Hệ thống chạy rất mượt mà!",
         ] {
             collected.extend(sp.push(chunk));
+            assert!(!sp.pending_visible().contains("Đang suy luận"));
         }
         collected.extend(sp.flush());
         assert_eq!(
@@ -295,5 +366,25 @@ mod tests {
         let input = "<think>\nĐang suy luận logic...\n</think>\nChào bạn, tôi có thể giúp gì?";
         let out = sanitize_text_for_voice(input);
         assert_eq!(out, "Chào bạn, tôi có thể giúp gì?");
+    }
+
+    #[test]
+    fn test_sanitize_tech_terms_and_paths() {
+        let input = "Docker và GitHub đang dùng AI kiểm tra /home/ngoctu/Tài liệu/Cá nhân/CV_2026.pdf (292.8 KB), hỏi ai làm?";
+        let out = sanitize_text_for_voice(input);
+        assert!(out.contains("Đóc cơ"), "Got: {}", out);
+        assert!(out.contains("Gít Hắp"), "Got: {}", out);
+        assert!(out.contains("ây ai kiểm tra"), "Got: {}", out);
+        assert!(out.contains("hỏi ai làm"), "Lowercase 'ai' must stay intact: {}", out);
+        assert!(out.contains("292 phẩy 8 ki lô bai"), "Got: {}", out);
+        assert!(out.contains("Cá nhân, CV 2026.pdf"), "Got: {}", out);
+    }
+
+    #[test]
+    fn test_sanitize_strips_markdown_tables() {
+        let input = "| **Đặc điểm** | Mô tả |\n|---|---|\n| Không sáng | Bẻ cong ánh sáng |";
+        let out = sanitize_text_for_voice(input);
+        assert!(!out.contains('|') && !out.contains("---"), "Got: {}", out);
+        assert!(out.contains("Đặc điểm Mô tả"), "Got: {}", out);
     }
 }
