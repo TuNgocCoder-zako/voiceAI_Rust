@@ -246,6 +246,7 @@ impl OpenWakeWordDetector {
             cwd.join("models/wakeword"),
             home.join("Projects/rust/voice-ai/models/wakeword"),
             home.join(".local/share/voice-ai/models/wakeword"),
+            PathBuf::from("/usr/share/voice-ai/models/wakeword"),
         ];
 
         let dir = candidates

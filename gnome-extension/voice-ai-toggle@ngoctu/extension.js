@@ -8,19 +8,27 @@ import * as QuickSettings from 'resource:///org/gnome/shell/ui/quickSettings.js'
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 
 const SERVICE_NAME = 'voice-ai';
-const AI_BIN_PATH = GLib.build_filenamev([
-    GLib.get_home_dir(),
-    '.local',
-    'bin',
-    'ai-assistant-rs',
-]);
+const AI_BIN_CANDIDATES = [
+    GLib.build_filenamev([GLib.get_home_dir(), '.local', 'bin', 'ai-assistant-rs']),
+    '/usr/bin/ai-assistant-rs',
+    '/usr/local/bin/ai-assistant-rs',
+];
+
+function resolveAiBinPath() {
+    for (const candidate of AI_BIN_CANDIDATES) {
+        if (GLib.file_test(candidate, GLib.FileTest.IS_EXECUTABLE)) {
+            return candidate;
+        }
+    }
+    return 'ai-assistant-rs';
+}
 
 const VoiceAIToggle = GObject.registerClass(
 class VoiceAIToggle extends QuickSettings.QuickMenuToggle {
-    _init(onToggleBrightness) {
+    _init() {
         super._init({
             title: 'Voice AI',
-            subtitle: 'Đã tắt (Tiết kiệm VRAM)',
+            subtitle: 'Đã tắt (Nghỉ)',
             iconName: 'microphone-disabled-symbolic',
             toggleMode: true,
         });
@@ -33,7 +41,7 @@ class VoiceAIToggle extends QuickSettings.QuickMenuToggle {
         this.menu.setHeader(
             'audio-input-microphone-symbolic',
             'Voice AI Assistant',
-            'Bật/Tắt để quản lý ~1 GB VRAM'
+            'Bật/Tắt dịch vụ nền Voice AI'
         );
 
         this.menu.addAction('Mở khung Chat (--chat)', () => {
@@ -48,20 +56,17 @@ class VoiceAIToggle extends QuickSettings.QuickMenuToggle {
             this._runCommandAfterEnsureRunning(['--enroll']);
         }, 'avatar-default-symbolic');
 
+        this.menu.addAction('Đổi giao diện (Sáng / Tối / Tự động)', () => {
+            this._runCommandAfterEnsureRunning(['--theme', 'toggle']);
+        }, 'weather-clear-night-symbolic');
+
+        this.menu.addAction('Cài đặt & Tinh chỉnh (--settings)', () => {
+            this._runCommandAfterEnsureRunning(['--settings']);
+        }, 'emblem-system-symbolic');
+
         this.menu.addAction('Khởi động lại dịch vụ', () => {
             this._runSystemctl('restart');
         }, 'view-refresh-symbolic');
-
-        this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
-
-        this._brightnessSwitch = new PopupMenu.PopupSwitchMenuItem(
-            'Hiện thanh Độ sáng màn hình',
-            false
-        );
-        this._brightnessSwitch.connect('toggled', (_item, state) => {
-            onToggleBrightness?.(state);
-        });
-        this.menu.addMenuItem(this._brightnessSwitch);
 
         this.connect('clicked', () => this._onClicked());
         this.connect('destroy', () => this._onDestroy());
@@ -108,19 +113,19 @@ class VoiceAIToggle extends QuickSettings.QuickMenuToggle {
                         this.set({
                             checked: true,
                             iconName: 'audio-input-microphone-symbolic',
-                            subtitle: 'Đang nạp Whisper (~1 GB VRAM)...',
+                            subtitle: 'Đang nạp mô hình...',
                         });
                     } else if (active) {
                         this.set({
                             checked: true,
                             iconName: 'audio-input-microphone-symbolic',
-                            subtitle: 'Đang chạy (~1 GB VRAM)',
+                            subtitle: 'Đang chạy nền',
                         });
                     } else {
                         this.set({
                             checked: false,
                             iconName: 'microphone-disabled-symbolic',
-                            subtitle: 'Đã tắt (Tiết kiệm VRAM)',
+                            subtitle: 'Đã tắt (Nghỉ)',
                         });
                     }
                 } catch {
@@ -148,7 +153,7 @@ class VoiceAIToggle extends QuickSettings.QuickMenuToggle {
             ? 'Đang khởi động...'
             : action === 'restart'
                 ? 'Đang khởi động lại...'
-                : 'Đang tắt & giải phóng VRAM...';
+                : 'Đang tắt dịch vụ...';
 
         this.set({
             checked: isStarting,
@@ -193,8 +198,9 @@ class VoiceAIToggle extends QuickSettings.QuickMenuToggle {
 
         const launchCli = () => {
             try {
+                const binPath = resolveAiBinPath();
                 Gio.Subprocess.new(
-                    [AI_BIN_PATH, ...args],
+                    [binPath, ...args],
                     Gio.SubprocessFlags.NONE
                 );
             } catch (err) {
@@ -229,8 +235,6 @@ export default class VoiceAIToggleExtension extends Extension {
         if (!this._quickSettings)
             return;
 
-        this._showBrightness = false;
-        this._brightnessConnections = [];
         this._waitSourceId = null;
         this._menuOpenId = null;
 
@@ -238,10 +242,7 @@ export default class VoiceAIToggleExtension extends Extension {
         this._panelIcon = this._indicator._addIndicator();
         this._panelIcon.icon_name = 'audio-input-microphone-symbolic';
 
-        this._toggle = new VoiceAIToggle(show => {
-            this._showBrightness = show;
-            this._applyBrightnessVisibility();
-        });
+        this._toggle = new VoiceAIToggle();
         this._toggle.bind_property(
             'checked',
             this._panelIcon,
@@ -259,7 +260,7 @@ export default class VoiceAIToggleExtension extends Extension {
             return;
 
         // QuickSettings._setupIndicators() chạy async lúc khởi động shell
-        if (!qs._brightness || !qs._brightness.get_parent()) {
+        if (!qs.menu || !qs._indicators) {
             this._waitSourceId = GLib.timeout_add(
                 GLib.PRIORITY_DEFAULT,
                 100,
@@ -272,33 +273,20 @@ export default class VoiceAIToggleExtension extends Extension {
             return;
         }
 
-        // 1. Ẩn thanh tăng giảm độ sáng màn hình & giữ ẩn kể cả khi BrightnessManager sync
-        const brightnessItems = qs._brightness.quickSettingsItems ?? [];
-        for (const item of brightnessItems) {
-            const id = item.connect('notify::visible', () => {
-                if (!this._showBrightness && item.visible)
-                    item.visible = false;
-            });
-            this._brightnessConnections.push({item, id});
-        }
-        this._applyBrightnessVisibility();
-
-        // 2. Chèn icon chỉ báo vào thanh top bar (chỉ hiện khi Voice AI đang bật)
-        qs._indicators.insert_child_below(this._indicator, qs._brightness);
-
-        // 3. Chèn nút Voice AI vào đúng vị trí thanh tăng giảm độ sáng (trải full 2 cột)
-        const sibling = brightnessItems[0]
-            ?? qs._camera?.quickSettingsItems?.[0]
-            ?? qs._network?.quickSettingsItems?.[0]
-            ?? qs._backgroundApps?.quickSettingsItems?.at(-1)
-            ?? null;
-
-        if (sibling)
-            qs.menu.insertItemBefore(this._toggle, sibling, 2);
+        // 1. Chèn icon chỉ báo vào thanh top bar (chỉ hiện khi Voice AI đang bật)
+        if (qs._brightness?.get_parent())
+            qs._indicators.insert_child_below(this._indicator, qs._brightness);
         else
-            qs.menu.addItem(this._toggle, 2);
+            qs._indicators.add_child(this._indicator);
 
-        // 4. Đồng bộ trạng thái dịch vụ mỗi khi người dùng mở bảng Quick Settings
+        // 2. Chèn nút Voice AI gọn 1 cột trong lưới Quick Settings, KHÔNG ẩn thanh độ sáng màn hình
+        const sibling = qs._backgroundApps?.quickSettingsItems?.at(-1) ?? null;
+        if (sibling && typeof qs.menu.insertItemBefore === 'function')
+            qs.menu.insertItemBefore(this._toggle, sibling, 1);
+        else
+            qs.menu.addItem(this._toggle, 1);
+
+        // 3. Đồng bộ trạng thái dịch vụ mỗi khi người dùng mở bảng Quick Settings
         this._menuOpenId = qs.menu.connect(
             'open-state-changed',
             (_menu, isOpen) => {
@@ -310,31 +298,10 @@ export default class VoiceAIToggleExtension extends Extension {
         this._toggle.syncState();
     }
 
-    _applyBrightnessVisibility() {
-        const qs = this._quickSettings;
-        const brightnessItems = qs?._brightness?.quickSettingsItems ?? [];
-        const hasScale = Boolean(Main.brightnessManager?.globalScale);
-        for (const item of brightnessItems) {
-            item.visible = this._showBrightness && hasScale;
-        }
-    }
-
     disable() {
         if (this._waitSourceId) {
             GLib.source_remove(this._waitSourceId);
             this._waitSourceId = null;
-        }
-
-        if (this._brightnessConnections) {
-            for (const {item, id} of this._brightnessConnections) {
-                try {
-                    item.disconnect(id);
-                    item.visible = Boolean(Main.brightnessManager?.globalScale);
-                } catch {
-                    // ignore
-                }
-            }
-            this._brightnessConnections = [];
         }
 
         if (this._menuOpenId && this._quickSettings?.menu) {

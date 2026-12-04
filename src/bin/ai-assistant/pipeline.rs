@@ -145,10 +145,7 @@ async fn finish_idle_if_needed(ctx: &AppContext, update_ui: bool) {
         && !ctx.state_manager.has_manual_trigger()
         && !ctx.state_manager.has_enroll_trigger()
         && !ctx.tts.is_speaking()
-        && !matches!(
-            ctx.state_manager.get_state_sync(),
-            AssistantState::Listening | AssistantState::Enrolling
-        )
+        && ctx.state_manager.get_state_sync() != AssistantState::Enrolling
     {
         ctx.state_manager.set_state(AssistantState::Idle, None).await;
     }
@@ -372,8 +369,9 @@ async fn listen_and_transcribe_turn(
     wait_secs: f32,
     is_followup_turn: bool,
     stage1_score: Option<f32>,
+    quiet_relisten: bool,
 ) -> TurnListenOutcome {
-    if is_followup_turn {
+    if is_followup_turn && !quiet_relisten {
         // Chờ ngắn để dư âm loa từ câu trả lời trước tắt hẳn rồi mới mở lại micro
         tokio::time::sleep(tokio::time::Duration::from_millis(280)).await;
         if ctx.state_manager.is_interrupted() {
@@ -433,9 +431,11 @@ async fn listen_and_transcribe_turn(
                 None,
             )
             .await;
-    } else {
+    } else if !quiet_relisten {
         let label = if is_followup_turn && voice_ai::tools::files::has_pending_delete() {
             "Chờ duyệt xóa (nói 'Duyệt xóa' / 'Hủy xóa')..."
+        } else if is_followup_turn && voice_ai::core::state::is_always_listen_followup() {
+            "Đang nghe liên tục (nói 'tạm biệt' để dừng)..."
         } else if is_followup_turn {
             "Đang nghe tiếp (nói để hỏi tiếp)..."
         } else {
@@ -649,9 +649,21 @@ async fn run_followup_session_with_bargein(
 
     let wait_secs = followup_wait_secs();
     let max_turns = max_continuous_turns();
+    let mut turn: usize = 0;
+    let mut quiet_relisten = false;
+    let mut consecutive_rejects: u8 = 0;
 
-    for turn in 1..=max_turns {
-        if ctx.state_manager.is_interrupted() || ctx.state_manager.has_manual_trigger() {
+    loop {
+        if ctx.state_manager.is_interrupted()
+            || ctx.state_manager.has_manual_trigger()
+            || ctx.state_manager.has_enroll_trigger()
+            || voice_ai::core::state::take_open_settings_request()
+        {
+            break;
+        }
+        let keep_forever = voice_ai::core::state::is_always_listen_followup();
+        turn += 1;
+        if !keep_forever && turn > max_turns {
             break;
         }
 
@@ -669,10 +681,13 @@ async fn run_followup_session_with_bargein(
             turn_wait,
             true,
             stage1_score,
+            quiet_relisten,
         )
         .await
         {
             TurnListenOutcome::Command { text: q, .. } => {
+                quiet_relisten = false;
+                consecutive_rejects = 0;
                 if is_exit_phrase(&q) {
                     speak_ui_line(ctx, "Dạ vâng, khi nào cần bạn cứ gọi tôi nhé.", true).await;
                     break;
@@ -702,12 +717,23 @@ async fn run_followup_session_with_bargein(
                 }
             }
             TurnListenOutcome::VoiceRejected => {
+                consecutive_rejects = consecutive_rejects.saturating_add(1);
+                if keep_forever && consecutive_rejects < 3 {
+                    play_chime(ChimeType::Error);
+                    quiet_relisten = true;
+                    continue;
+                }
                 notify_voice_mismatch_and_close(ctx, true).await;
                 return None;
             }
-            TurnListenOutcome::SilentOrEmpty
-            | TurnListenOutcome::Interrupted
-            | TurnListenOutcome::Error => break,
+            TurnListenOutcome::SilentOrEmpty => {
+                if keep_forever && !voice_ai::tools::files::has_pending_delete() {
+                    quiet_relisten = true;
+                    continue;
+                }
+                break;
+            }
+            TurnListenOutcome::Interrupted | TurnListenOutcome::Error => break,
         }
     }
 
@@ -754,6 +780,7 @@ pub async fn capture_and_handle_followup_with_bargein(
             6.0,
             false,
             cur_stage1,
+            false,
         )
         .await
         {
@@ -992,7 +1019,7 @@ async fn execute_llm_query_with_idle(
         let timer_ctx = voice_ai::core::nlu::router::TIMER_MANAGER.active_system_context();
         format!(
             "{}\n[Ngữ cảnh thời gian thực]: Bây giờ là {}.{}{}",
-            voice_ai::ai::ollama::SYSTEM_PROMPT,
+            voice_ai::ai::ollama::load_effective_system_prompt(),
             now_clock,
             timer_ctx,
             mem_ctx

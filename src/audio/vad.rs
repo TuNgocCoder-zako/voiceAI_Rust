@@ -226,6 +226,7 @@ impl SileroVad {
             cwd.join("models/vad/silero_vad.onnx"),
             home.join("Projects/rust/voice-ai/models/vad/silero_vad.onnx"),
             home.join(".local/share/voice-ai/models/vad/silero_vad.onnx"),
+            PathBuf::from("/usr/share/voice-ai/models/vad/silero_vad.onnx"),
         ];
 
         let path = candidates.into_iter().find(|p| p.exists())?;

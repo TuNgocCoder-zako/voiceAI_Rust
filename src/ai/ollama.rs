@@ -14,6 +14,59 @@ Nguyên tắc hoạt động & trả lời:\n\
 - Quy tắc xóa tệp bắt buộc: luôn gọi delete_home_files với action=request trước để liệt kê danh sách tệp cho người dùng duyệt; tuyệt đối không gọi action=confirm khi người dùng chưa xem danh sách và xác nhận ở lượt sau.\n\
 ";
 
+pub fn system_prompt_path() -> std::path::PathBuf {
+    if let Ok(p) = std::env::var("AI_ASSISTANT_SYSTEM_PROMPT") {
+        let trimmed = p.trim();
+        if !trimmed.is_empty() {
+            return std::path::PathBuf::from(trimmed);
+        }
+    }
+    dirs::data_local_dir()
+        .unwrap_or_else(|| dirs::home_dir().unwrap_or_default().join(".local/share"))
+        .join("voice-ai")
+        .join("system_prompt.txt")
+}
+
+pub fn load_effective_system_prompt() -> String {
+    let path = system_prompt_path();
+    if let Ok(raw) = std::fs::read_to_string(&path) {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    SYSTEM_PROMPT.trim_end().to_string()
+}
+
+pub fn save_custom_system_prompt(content: &str) -> Result<String, String> {
+    let clean = content.trim();
+    if clean.is_empty() {
+        return reset_custom_system_prompt();
+    }
+    let path = system_prompt_path();
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("Không tạo được thư mục lưu prompt: {}", e))?;
+    }
+    let tmp = path.with_extension("txt.tmp");
+    if std::fs::write(&tmp, clean).is_ok() {
+        std::fs::rename(&tmp, &path)
+            .map_err(|e| format!("Không lưu được file system_prompt.txt: {}", e))?;
+    } else {
+        std::fs::write(&path, clean)
+            .map_err(|e| format!("Không ghi được file system_prompt.txt: {}", e))?;
+    }
+    Ok(format!("Đã lưu System Prompt tùy chỉnh vào {}.", path.display()))
+}
+
+pub fn reset_custom_system_prompt() -> Result<String, String> {
+    let path = system_prompt_path();
+    if path.exists() {
+        std::fs::remove_file(&path)
+            .map_err(|e| format!("Không xóa được file system_prompt.txt: {}", e))?;
+    }
+    Ok("Đã khôi phục System Prompt mặc định.".to_string())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackendKind {
     Ollama,
@@ -705,5 +758,30 @@ impl OllamaClient {
         }
 
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_custom_system_prompt_persistence_and_reset() {
+        let tmp = std::env::temp_dir().join("voice_ai_test_system_prompt.txt");
+        let _ = std::fs::remove_file(&tmp);
+        std::env::set_var("AI_ASSISTANT_SYSTEM_PROMPT", &tmp);
+
+        assert!(load_effective_system_prompt().contains("Alexa"));
+        let res = save_custom_system_prompt("Bạn là trợ lý tùy chỉnh ngắn gọn.");
+        assert!(res.is_ok());
+        assert_eq!(
+            load_effective_system_prompt(),
+            "Bạn là trợ lý tùy chỉnh ngắn gọn."
+        );
+
+        let reset = reset_custom_system_prompt();
+        assert!(reset.is_ok());
+        assert!(load_effective_system_prompt().contains("Alexa"));
+        let _ = std::fs::remove_file(&tmp);
     }
 }

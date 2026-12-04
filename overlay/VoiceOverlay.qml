@@ -12,8 +12,45 @@ ShellRoot {
     }
 
     property string assistantBin: {
-        let home = Quickshell.env("HOME") || "/home/ngoctu";
-        return home + "/.local/bin/ai-assistant-rs";
+        let explicitBin = Quickshell.env("AI_ASSISTANT_BIN");
+        if (explicitBin && explicitBin.length > 0) return explicitBin;
+        let home = Quickshell.env("HOME");
+        if (home && home.length > 0) return home + "/.local/bin/ai-assistant-rs";
+        return "/usr/bin/ai-assistant-rs";
+    }
+
+    Process {
+        id: binProbeUserRunner
+        property string homePath: Quickshell.env("HOME") || ""
+        command: ["/bin/sh", "-c", "[ -n \"$1\" ] && [ -x \"$1/.local/bin/ai-assistant-rs\" ]", "--", homePath]
+        onExited: (exitCode) => {
+            let explicitBin = Quickshell.env("AI_ASSISTANT_BIN");
+            if (explicitBin && explicitBin.length > 0) return;
+            if (exitCode === 0 && homePath.length > 0) {
+                root.assistantBin = homePath + "/.local/bin/ai-assistant-rs";
+            } else {
+                binProbeSysRunner.running = true;
+            }
+        }
+    }
+
+    Process {
+        id: binProbeSysRunner
+        command: ["/bin/sh", "-c", "[ -x /usr/bin/ai-assistant-rs ]"]
+        onExited: (exitCode) => {
+            if (exitCode === 0) {
+                root.assistantBin = "/usr/bin/ai-assistant-rs";
+            } else {
+                root.assistantBin = "/usr/local/bin/ai-assistant-rs";
+            }
+        }
+    }
+
+    Component.onCompleted: {
+        let explicitBin = Quickshell.env("AI_ASSISTANT_BIN");
+        if (!explicitBin || explicitBin.length === 0) {
+            binProbeUserRunner.running = true;
+        }
     }
 
     property string currentStatus: "idle"   // "idle", "listening", "thinking", "speaking", "enrolling"
@@ -38,14 +75,78 @@ ShellRoot {
     property string lastRawState: ""
     property bool isCardDismissed: false
 
+    property string themeMode: "auto"       // "auto", "light", "dark"
+    property string resolvedTheme: "dark"   // "light", "dark"
+    readonly property bool isDark: resolvedTheme !== "light"
+
+    property bool isSettingsMode: false
+    property bool isOnboardingFlow: false
+    property int settingsStep: 0            // 0: Hệ thống, 1: Giao diện & Giọng, 2: Prompt, 3: Bảo mật & Nghe
+    property bool onboardingDone: false
+    property bool alwaysListenFollowup: false
+    property string systemPromptText: ""
+    property string systemPromptPath: "~/.local/share/voice-ai/system_prompt.txt"
+    property string activeVoiceId: "ngoc_lan"
+    property real activeVoiceSpeed: 1.15
+    property var voiceOptions: [
+        { id: "ngoc_lan", name: "Ngọc Lan (Nữ)", note: "miền Bắc ấm áp" },
+        { id: "minh_anh", name: "Minh Anh (Nữ)", note: "rõ ràng, dứt khoát" },
+        { id: "quang_huy", name: "Quang Huy (Nam)", note: "nhẹ nhàng, tự nhiên" },
+        { id: "yen_nhi", name: "Yến Nhi (Nữ)", note: "miền Nam ngọt ngào" },
+        { id: "thanh_nien", name: "Thanh Niên (Nam)", note: "trầm khỏe" }
+    ]
+    property var systemChecks: ({
+        mic_ok: true,
+        tts_ok: true,
+        ollama_ok: true,
+        ollama_model: "qwen3.8:2b",
+        whisper_gpu: true
+    })
+
     // Bảng màu nhấn dịu nhẹ theo trạng thái
     readonly property color accentColor: {
-        if (currentStatus === "enrolling") return "#34d399";
-        if (currentStatus === "listening") return "#f472b6";
-        if (currentStatus === "thinking") return "#a78bfa";
-        if (currentStatus === "speaking") return "#38bdf8";
-        return "#6366f1";
+        if (currentStatus === "enrolling") return isDark ? "#34d399" : "#059669";
+        if (currentStatus === "listening") return isDark ? "#f472b6" : "#db2777";
+        if (currentStatus === "thinking") return isDark ? "#a78bfa" : "#7c3aed";
+        if (currentStatus === "speaking") return isDark ? "#38bdf8" : "#0284c7";
+        return isDark ? "#6366f1" : "#4f46e5";
     }
+
+    // Bảng màu Glassmorphism sắc nét Sáng / Tối cho toàn bộ Overlay
+    readonly property color surfaceBg: isDark ? Qt.rgba(0.067, 0.078, 0.114, 0.96) : Qt.rgba(0.992, 0.996, 1.000, 0.97)
+    readonly property color surfaceSolidBg: isDark ? "#11141d" : "#fdfeff"
+    readonly property color glassHighlight: isDark ? Qt.rgba(1, 1, 1, 0.12) : Qt.rgba(1, 1, 1, 1.0)
+    readonly property color outerRingColor: isDark ? Qt.rgba(0, 0, 0, 0.55) : Qt.rgba(0.06, 0.10, 0.20, 0.12)
+    readonly property color surfaceElevated: isDark ? Qt.rgba(1, 1, 1, 0.08) : Qt.rgba(0.06, 0.10, 0.18, 0.08)
+    readonly property color surfaceButton: isDark ? Qt.rgba(1, 1, 1, 0.045) : "#f1f5f9"
+    readonly property color surfaceHover: isDark ? Qt.rgba(1, 1, 1, 0.095) : "#e2e8f0"
+    readonly property color surfaceActionHover: isDark ? Qt.rgba(1, 1, 1, 0.095) : "#e2e8f0"
+    readonly property color segmentTrackBg: isDark ? Qt.rgba(0, 0, 0, 0.34) : "#eef2f6"
+    readonly property color segmentActiveBg: isDark ? "#1d2333" : "#ffffff"
+    readonly property color selectedBg: isDark ? Qt.rgba(0.23, 0.37, 0.72, 0.34) : "#eff6ff"
+    readonly property color selectedBorder: isDark ? "#60a5fa" : "#3b82f6"
+    readonly property color selectedText: isDark ? "#eff6ff" : "#1d4ed8"
+    readonly property color borderSubtle: isDark ? Qt.rgba(1, 1, 1, 0.11) : Qt.rgba(0.06, 0.10, 0.18, 0.13)
+    readonly property color borderControl: isDark ? Qt.rgba(1, 1, 1, 0.09) : Qt.rgba(0.06, 0.10, 0.18, 0.10)
+    readonly property color borderControlHover: isDark ? Qt.rgba(1, 1, 1, 0.22) : Qt.rgba(0.06, 0.10, 0.18, 0.24)
+    readonly property color textPrimary: isDark ? "#f8fafc" : "#0f172a"
+    readonly property color textBody: isDark ? "#e2e8f0" : "#1e293b"
+    readonly property color textSecondary: isDark ? "#cbd5e1" : "#334155"
+    readonly property color textMuted: isDark ? "#94a3b8" : "#64748b"
+    readonly property color textDim: isDark ? "#64748b" : "#94a3b8"
+    readonly property color shimmerPrimary: isDark ? "#23283a" : "#cbd5e1"
+    readonly property color shimmerSecondary: isDark ? "#1b1f2e" : "#e2e8f0"
+    readonly property color deepBg: isDark ? Qt.rgba(0.31, 0.27, 0.72, 0.36) : "#ede9fe"
+    readonly property color deepBorder: isDark ? "#818cf8" : "#7c3aed"
+    readonly property color deepDot: isDark ? "#a5b4fc" : "#6d28d9"
+    readonly property color deepText: isDark ? "#e0e7ff" : "#4c1d95"
+    readonly property color enrollBg: isDark ? Qt.rgba(0.06, 0.36, 0.24, 0.32) : "#ecfdf5"
+    readonly property color enrollBgHover: isDark ? Qt.rgba(0.06, 0.42, 0.28, 0.45) : "#d1fae5"
+    readonly property color enrollText: isDark ? "#6ee7b7" : "#047857"
+    readonly property color sendDisabledBg: isDark ? Qt.rgba(1, 1, 1, 0.07) : "#e2e8f0"
+    readonly property color stopBg: isDark ? "#1cef4444" : "#14dc2626"
+    readonly property color stopBgHover: isDark ? "#33ef4444" : "#24dc2626"
+    readonly property color stopText: isDark ? "#f87171" : "#dc2626"
 
     onIsTextModeChanged: {
         if (root.isTextMode) {
@@ -98,9 +199,58 @@ ShellRoot {
             if (root.ownerEnrolled !== nextOwnerEnrolled) {
                 root.ownerEnrolled = nextOwnerEnrolled;
             }
+            if (data.theme_mode && root.themeMode !== data.theme_mode) {
+                root.themeMode = data.theme_mode;
+            }
+            if (data.theme && root.resolvedTheme !== data.theme) {
+                root.resolvedTheme = data.theme;
+            }
+            if (data.onboarding_completed !== undefined) {
+                root.onboardingDone = !!data.onboarding_completed;
+            }
+            if (data.always_listen_followup !== undefined) {
+                root.alwaysListenFollowup = !!data.always_listen_followup;
+            }
+            if (data.system_prompt !== undefined && data.system_prompt.length > 0) {
+                root.systemPromptText = data.system_prompt;
+                if (!systemPromptInput.activeFocus) {
+                    systemPromptInput.text = data.system_prompt;
+                }
+            }
+            if (data.system_prompt_path && data.system_prompt_path.length > 0) {
+                root.systemPromptPath = data.system_prompt_path;
+            }
+            if (data.voice_id && data.voice_id.length > 0 && root.activeVoiceId !== data.voice_id) {
+                root.activeVoiceId = data.voice_id;
+            }
+            if (data.voice_speed && data.voice_speed > 0.4) {
+                root.activeVoiceSpeed = data.voice_speed;
+            }
+            if (data.voices && data.voices.length > 0) {
+                root.voiceOptions = data.voices;
+            }
+            if (data.checks) {
+                root.systemChecks = data.checks;
+            }
+
+            if (st === "onboarding" || st === "settings") {
+                let firstRun = (st === "onboarding");
+                root.isOnboardingFlow = firstRun;
+                if (!root.isSettingsMode) {
+                    root.settingsStep = firstRun ? 0 : 1;
+                }
+                root.isSettingsMode = true;
+                root.isTextMode = false;
+                root.isCardDismissed = true;
+                root.isLongAnswer = false;
+                root.isVisible = true;
+                autoCollapseTimer.stop();
+                hideTimer.stop();
+            }
 
             if (st === "chat") {
                 if (!root.isTextMode) {
+                    root.isSettingsMode = false;
                     root.isVisible = true;
                     root.isTextMode = true;
                     root.userIsTyping = false;
@@ -165,6 +315,7 @@ ShellRoot {
 
             // Chuyển đổi trạng thái đóng / mở mượt mà & tắt gọn khi hết phiên
             if (st === "enrolling") {
+                root.isSettingsMode = false;
                 root.isTextMode = false;
                 root.userIsTyping = false;
                 root.isCardDismissed = true;
@@ -172,7 +323,12 @@ ShellRoot {
                 autoCollapseTimer.stop();
                 hideTimer.stop();
                 root.isVisible = true;
+            } else if (st === "onboarding" || st === "settings") {
+                autoCollapseTimer.stop();
+                hideTimer.stop();
+                root.isVisible = true;
             } else if (st === "thinking" || st === "speaking") {
+                root.isSettingsMode = false;
                 if (!root.userIsTyping && textInput.text.trim().length === 0) {
                     root.isTextMode = false;
                 }
@@ -180,11 +336,15 @@ ShellRoot {
                 hideTimer.stop();
                 root.isVisible = true;
             } else if (st === "listening") {
+                root.isSettingsMode = false;
                 hideTimer.stop();
                 autoCollapseTimer.stop();
                 root.isVisible = true;
             } else if (st === "idle") {
-                if (root.isTextMode) {
+                if (root.isSettingsMode) {
+                    autoCollapseTimer.stop();
+                    hideTimer.stop();
+                } else if (root.isTextMode) {
                     if (textInput.text.trim().length > 0 || root.userIsTyping || textInput.inputMethodComposing) {
                         autoCollapseTimer.stop();
                         hideTimer.stop();
@@ -352,6 +512,129 @@ ShellRoot {
         showToast("Đang nghe câu mới...");
     }
 
+    function cycleThemeMode() {
+        let nextMode = root.themeMode === "auto" ? "light" : (root.themeMode === "light" ? "dark" : "auto");
+        setThemeModeExplicit(nextMode);
+    }
+
+    function setThemeModeExplicit(mode) {
+        root.themeMode = mode;
+        if (mode === "light" || mode === "dark") {
+            root.resolvedTheme = mode;
+        }
+        if (cmdRunner.running) cmdRunner.running = false;
+        cmdRunner.commandList = [root.assistantBin, "--theme", mode];
+        cmdRunner.running = true;
+        let label = mode === "light" ? "Giao diện Sáng" : (mode === "dark" ? "Giao diện Tối" : "Giao diện Tự động");
+        showToast(label);
+    }
+
+    function selectVoiceProfile(voiceId) {
+        root.activeVoiceId = voiceId;
+        if (cmdRunner.running) cmdRunner.running = false;
+        cmdRunner.commandList = [root.assistantBin, "--set-voice", voiceId];
+        cmdRunner.running = true;
+        showToast("Đã chọn giọng đọc");
+    }
+
+    function selectVoiceSpeed(spd) {
+        root.activeVoiceSpeed = spd;
+        if (cmdRunner.running) cmdRunner.running = false;
+        cmdRunner.commandList = [root.assistantBin, "--set-speed", spd.toFixed(2)];
+        cmdRunner.running = true;
+        showToast("Tốc độ " + spd.toFixed(2) + "x");
+    }
+
+    function previewVoiceSpeech() {
+        if (cmdRunner.running) cmdRunner.running = false;
+        cmdRunner.commandList = [root.assistantBin, "--speak", "Xin chào, tôi là trợ lý AI của bạn. Rất vui được hỗ trợ hôm nay."];
+        cmdRunner.running = true;
+        showToast("Đang đọc mẫu giọng...");
+    }
+
+    function openSettingsOverlay(onboarding) {
+        root.isOnboardingFlow = !!onboarding;
+        root.settingsStep = onboarding ? 0 : 1;
+        root.isSettingsMode = true;
+        root.isTextMode = false;
+        root.isCardDismissed = true;
+        root.isLongAnswer = false;
+        root.isVisible = true;
+        autoCollapseTimer.stop();
+        hideTimer.stop();
+        if (cmdRunner.running) cmdRunner.running = false;
+        cmdRunner.commandList = [root.assistantBin, onboarding ? "--onboarding" : "--settings"];
+        cmdRunner.running = true;
+    }
+
+    function closeSettingsOverlay(markOnboardingDone) {
+        root.isSettingsMode = false;
+        if (markOnboardingDone) {
+            root.onboardingDone = true;
+            if (cmdRunner.running) cmdRunner.running = false;
+            cmdRunner.commandList = [root.assistantBin, "--complete-onboarding"];
+            cmdRunner.running = true;
+            showToast("Sẵn sàng sử dụng!");
+        }
+        if (root.currentStatus === "idle" && !root.isTextMode) {
+            root.isVisible = false;
+        }
+    }
+
+    function toggleAlwaysListenFollowup() {
+        let nextVal = !root.alwaysListenFollowup;
+        root.alwaysListenFollowup = nextVal;
+        if (cmdRunner.running) cmdRunner.running = false;
+        cmdRunner.commandList = [root.assistantBin, "--always-listen", nextVal ? "on" : "off"];
+        cmdRunner.running = true;
+        showToast(nextVal ? "Bật giữ mic nghe liên tục" : "Tự nghỉ sau 5.5s im lặng");
+    }
+
+    function saveSystemPromptText(text) {
+        root.systemPromptText = text;
+        if (cmdRunner.running) cmdRunner.running = false;
+        cmdRunner.commandList = [root.assistantBin, "--set-system-prompt", text];
+        cmdRunner.running = true;
+        showToast("Đã lưu file system_prompt.txt");
+    }
+
+    function resetSystemPromptText() {
+        if (cmdRunner.running) cmdRunner.running = false;
+        cmdRunner.commandList = [
+            "/bin/sh", "-c",
+            "\"$1\" --reset-system-prompt && \"$1\" --settings",
+            "--",
+            root.assistantBin
+        ];
+        cmdRunner.running = true;
+        showToast("Đã khôi phục System Prompt mặc định");
+    }
+
+    function formatMarkdownHtml(raw) {
+        if (!raw) return "";
+        let esc = raw
+            .replace(/&/g, "&amp;")
+            .replace(/</g, "&lt;")
+            .replace(/>/g, "&gt;");
+        let codeColor = root.isDark ? "#93c5fd" : "#1d4ed8";
+        let codeBg = root.isDark ? "#222638" : "#e2e8f0";
+        let headingColor = root.isDark ? "#c4b5fd" : "#5b21b6";
+        let lines = esc.split("\n");
+        let out = [];
+        for (let i = 0; i < lines.length; i++) {
+            let line = lines[i];
+            if (/^\s*#{1,3}\s+/.test(line)) {
+                line = line.replace(/^\s*#{1,3}\s+(.*)$/, "<b style='color:" + headingColor + ";'>$1</b>");
+            } else if (/^\s*[-*]\s+/.test(line)) {
+                line = line.replace(/^\s*[-*]\s+(.*)$/, "&bull; $1");
+            }
+            line = line.replace(/\*\*([^*]+)\*\*/g, "<b>$1</b>");
+            line = line.replace(/`([^`]+)`/g, "<span style='background-color:" + codeBg + "; color:" + codeColor + "; font-family:monospace;'>&nbsp;$1&nbsp;</span>");
+            out.push(line);
+        }
+        return out.join("<br/>");
+    }
+
     function sendTextQuery(text, deep, keepCard) {
         if (!text || text.trim().length === 0) return;
         autoCollapseTimer.stop();
@@ -424,7 +707,7 @@ ShellRoot {
 
         // Bề mặt cửa sổ cố định kích thước: tuyệt đối không resize surface ở mức WM/XWayland
         implicitWidth: 580
-        implicitHeight: 560
+        implicitHeight: 586
         color: "transparent"
 
         mask: Region {
@@ -439,21 +722,21 @@ ShellRoot {
             anchors.bottomMargin: 22
 
             width: 520
-            height: 516
+            height: 542
 
             // Chỉ trượt nhẹ + mờ dần (không scale chữ -> hiển thị sắc nét tuyệt đối 60 FPS)
             opacity: root.isVisible ? 1.0 : 0.0
-            property real slideY: root.isVisible ? 0.0 : 10.0
+            property real slideY: root.isVisible ? 0.0 : 12.0
 
             transform: Translate {
                 y: mainContent.slideY
             }
 
             Behavior on opacity {
-                NumberAnimation { duration: 170; easing.type: Easing.OutCubic }
+                NumberAnimation { duration: 180; easing.type: Easing.OutCubic }
             }
             Behavior on slideY {
-                NumberAnimation { duration: 190; easing.type: Easing.OutCubic }
+                NumberAnimation { duration: 240; easing.type: Easing.OutBack; easing.overshoot: 1.05 }
             }
 
             // Vùng mask xuyên chuột cho phần nền phía trên
@@ -467,11 +750,14 @@ ShellRoot {
 
             Item {
                 id: cardMaskItem
-                property real stableH: responseCard.shouldShowCard ? responseCard.targetHeight : 0
-                x: responseCard.x - 10
+                property real stableH: root.isSettingsMode ? settingsCard.targetHeight : (responseCard.shouldShowCard ? responseCard.targetHeight : 0)
+                property real activeW: root.isSettingsMode ? settingsCard.width : responseCard.width
+                property real activeX: root.isSettingsMode ? settingsCard.x : responseCard.x
+                property bool anyCard: root.isSettingsMode || responseCard.shouldShowCard
+                x: activeX - 10
                 y: pillContainer.y - 10 - stableH - 10
-                width: responseCard.shouldShowCard ? (responseCard.width + 20) : 0
-                height: responseCard.shouldShowCard ? (stableH + 20) : 0
+                width: anyCard ? (activeW + 20) : 0
+                height: anyCard ? (stableH + 20) : 0
             }
 
             // ==========================================================
@@ -490,7 +776,7 @@ ShellRoot {
                         if (hovered) {
                             autoCollapseTimer.stop();
                             hideTimer.stop();
-                        } else if (!root.isTextMode && !textInput.activeFocus && textInput.text.trim().length === 0 && root.currentStatus === "idle") {
+                        } else if (!root.isSettingsMode && !root.isTextMode && !textInput.activeFocus && textInput.text.trim().length === 0 && root.currentStatus === "idle") {
                             if (root.isLongAnswer && !root.isCardDismissed) {
                                 autoCollapseTimer.interval = 900;
                                 autoCollapseTimer.restart();
@@ -501,7 +787,7 @@ ShellRoot {
                     }
                 }
 
-                property bool shouldShowCard: !root.isCardDismissed && (
+                property bool shouldShowCard: !root.isSettingsMode && !root.isCardDismissed && (
                     root.isLongAnswer ||
                     (root.currentStatus === "thinking" && root.cardSessionQuery.length > 0 && root.cardSessionQuery === root.queryText)
                 )
@@ -536,35 +822,45 @@ ShellRoot {
                 opacity: shouldShowCard ? 1.0 : 0.0
 
                 Behavior on cardVisibleHeight {
-                    NumberAnimation { duration: 200; easing.type: Easing.OutCubic }
+                    NumberAnimation { duration: 230; easing.type: Easing.OutBack; easing.overshoot: 0.75 }
                 }
                 Behavior on opacity {
                     NumberAnimation { duration: 160; easing.type: Easing.OutCubic }
                 }
 
-                // Hào quang mảnh, dịu mắt thay vì viền cầu vồng rực
+                // Viền bóng mảnh ôm khít bo góc (không tạo hộp mờ thừa bên ngoài)
                 Rectangle {
                     anchors.fill: parent
-                    anchors.margins: -2
-                    radius: 20
-                    opacity: 0.24
-                    gradient: Gradient {
-                        orientation: Gradient.Horizontal
-                        GradientStop { position: 0.00; color: "#6366f1" }
-                        GradientStop { position: 0.50; color: "#a855f7" }
-                        GradientStop { position: 1.00; color: "#38bdf8" }
-                    }
+                    anchors.margins: -1
+                    radius: 19
+                    color: "transparent"
+                    border.width: 1
+                    border.color: root.outerRingColor
                 }
 
                 Rectangle {
                     id: cardBg
                     anchors.fill: parent
                     radius: 18
-                    color: "#12141c"
+                    color: root.surfaceBg
                     border.width: 1
-                    border.color: root.currentStatus === "thinking" ? "#3b325c" : "#262a3a"
+                    border.color: root.currentStatus === "thinking"
+                        ? (root.isDark ? "#6d5bd0" : "#a78bfa")
+                        : root.borderSubtle
                     clip: true
 
+                    // Viền phản sáng kính mờ phía cạnh trên
+                    Rectangle {
+                        anchors.top: parent.top
+                        anchors.left: parent.left
+                        anchors.right: parent.right
+                        anchors.leftMargin: 16
+                        anchors.rightMargin: 16
+                        height: 1
+                        color: root.glassHighlight
+                    }
+
+                    Behavior on color { ColorAnimation { duration: 180 } }
                     Behavior on border.color {
                         ColorAnimation { duration: 200 }
                     }
@@ -608,7 +904,7 @@ ShellRoot {
                                         Layout.fillWidth: true
                                         Layout.alignment: Qt.AlignVCenter
                                         text: root.queryText.length > 0 ? root.queryText : (root.currentStatus === "thinking" ? "Đang xử lý..." : "Phản hồi")
-                                        color: "#94a3b8"
+                                        color: root.textMuted
                                         font.pixelSize: 13
                                         font.family: "Noto Sans"
                                         font.weight: Font.Medium
@@ -642,12 +938,37 @@ ShellRoot {
                                 color: "#a78bfa"
                             }
 
+                            // Nút đổi giao diện Sáng / Tối / Tự động
+                            Rectangle {
+                                Layout.preferredWidth: 22
+                                Layout.preferredHeight: 22
+                                radius: 11
+                                color: cardThemeMouse.containsMouse ? root.surfaceHover : "transparent"
+                                Layout.alignment: Qt.AlignVCenter
+
+                                Text {
+                                    anchors.centerIn: parent
+                                    text: root.themeMode === "light" ? "☀" : (root.themeMode === "dark" ? "☾" : "◐")
+                                    font.pixelSize: 11
+                                    font.family: "Noto Sans"
+                                    color: cardThemeMouse.containsMouse ? root.textPrimary : root.textMuted
+                                }
+
+                                MouseArea {
+                                    id: cardThemeMouse
+                                    anchors.fill: parent
+                                    hoverEnabled: true
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: root.cycleThemeMode()
+                                }
+                            }
+
                             // Nút đóng mảnh (✕)
                             Rectangle {
                                 Layout.preferredWidth: 22
                                 Layout.preferredHeight: 22
                                 radius: 11
-                                color: closeCardMouse.containsMouse ? "#252938" : "transparent"
+                                color: closeCardMouse.containsMouse ? root.surfaceHover : "transparent"
                                 Layout.alignment: Qt.AlignVCenter
 
                                 Text {
@@ -655,7 +976,7 @@ ShellRoot {
                                     text: "✕"
                                     font.pixelSize: 11
                                     font.family: "Noto Sans"
-                                    color: closeCardMouse.containsMouse ? "#f8fafc" : "#64748b"
+                                    color: closeCardMouse.containsMouse ? root.textPrimary : root.textDim
                                 }
 
                                 MouseArea {
@@ -672,7 +993,7 @@ ShellRoot {
                         Rectangle {
                             Layout.fillWidth: true
                             Layout.preferredHeight: 1
-                            color: "#1e2230"
+                            color: root.surfaceElevated
                         }
 
                         // ── B. Nội dung câu trả lời / Shimmer suy luận ──
@@ -707,7 +1028,7 @@ ShellRoot {
 
                                     Text {
                                         text: root.isDeepThinking ? "Đang phân tích sâu với Qwen3..." : (root.statusText.length > 0 ? root.statusText : "Đang tổng hợp câu trả lời...")
-                                        color: "#cbd5e1"
+                                        color: root.textSecondary
                                         font.pixelSize: 13
                                         font.family: "Noto Sans"
                                         elide: Text.ElideRight
@@ -718,7 +1039,7 @@ ShellRoot {
                                         Layout.fillWidth: true
                                         Layout.preferredHeight: 9
                                         radius: 4.5
-                                        color: "#272b3d"
+                                        color: root.shimmerPrimary
                                         opacity: thinkingSkeleton.shimmerOpacity
                                     }
 
@@ -726,7 +1047,7 @@ ShellRoot {
                                         Layout.preferredWidth: parent.width * 0.68
                                         Layout.preferredHeight: 9
                                         radius: 4.5
-                                        color: "#222638"
+                                        color: root.shimmerSecondary
                                         opacity: thinkingSkeleton.shimmerOpacity * 0.85
                                     }
                                 }
@@ -776,8 +1097,9 @@ ShellRoot {
                                 TextEdit {
                                     id: answerText
                                     width: textFlickable.width - 8
-                                    text: root.longAnswerText
-                                    color: "#e8ecf4"
+                                    textFormat: TextEdit.RichText
+                                    text: root.formatMarkdownHtml(root.longAnswerText)
+                                    color: root.textBody
                                     font.pixelSize: 14
                                     font.family: "Noto Sans"
                                     font.weight: Font.Normal
@@ -816,7 +1138,7 @@ ShellRoot {
                                 Layout.preferredWidth: 26
                                 Layout.preferredHeight: 26
                                 radius: 13
-                                color: copyMouse.containsMouse ? "#222638" : "transparent"
+                                color: copyMouse.containsMouse ? root.surfaceActionHover : "transparent"
 
                                 Item {
                                     anchors.centerIn: parent
@@ -828,14 +1150,14 @@ ShellRoot {
                                         width: 9; height: 9; radius: 1.5
                                         color: "transparent"
                                         border.width: 1.3
-                                        border.color: copyMouse.containsMouse ? "#c4b5fd" : "#94a3b8"
+                                        border.color: copyMouse.containsMouse ? (root.isDark ? "#c4b5fd" : "#7c3aed") : root.textMuted
                                     }
                                     Rectangle {
                                         x: 0; y: 3
                                         width: 9; height: 9; radius: 1.5
-                                        color: "#12141c"
+                                        color: root.surfaceSolidBg
                                         border.width: 1.3
-                                        border.color: copyMouse.containsMouse ? "#c4b5fd" : "#94a3b8"
+                                        border.color: copyMouse.containsMouse ? (root.isDark ? "#c4b5fd" : "#7c3aed") : root.textMuted
                                     }
                                 }
 
@@ -853,14 +1175,14 @@ ShellRoot {
                                 Layout.preferredWidth: 26
                                 Layout.preferredHeight: 26
                                 radius: 13
-                                color: regenMouse.containsMouse ? "#222638" : "transparent"
+                                color: regenMouse.containsMouse ? root.surfaceActionHover : "transparent"
 
                                 Text {
                                     anchors.centerIn: parent
                                     text: "↻"
                                     font.pixelSize: 14
                                     font.family: "Noto Sans"
-                                    color: regenMouse.containsMouse ? "#93c5fd" : "#94a3b8"
+                                    color: regenMouse.containsMouse ? (root.isDark ? "#93c5fd" : "#2563eb") : root.textMuted
                                 }
 
                                 MouseArea {
@@ -880,14 +1202,14 @@ ShellRoot {
                                 Layout.preferredWidth: 26
                                 Layout.preferredHeight: 26
                                 radius: 13
-                                color: speakerMouse.containsMouse ? "#222638" : "transparent"
+                                color: speakerMouse.containsMouse ? root.surfaceActionHover : "transparent"
 
                                 Text {
                                     anchors.centerIn: parent
                                     text: root.currentStatus === "speaking" ? "❚❚" : "▶"
                                     font.pixelSize: root.currentStatus === "speaking" ? 9 : 10
                                     font.family: "Noto Sans"
-                                    color: root.currentStatus === "speaking" ? "#38bdf8" : (speakerMouse.containsMouse ? "#e2e8f0" : "#94a3b8")
+                                    color: root.currentStatus === "speaking" ? (root.isDark ? "#38bdf8" : "#0284c7") : (speakerMouse.containsMouse ? root.textPrimary : root.textMuted)
                                 }
 
                                 MouseArea {
@@ -931,6 +1253,936 @@ ShellRoot {
             }
 
             // ==========================================================
+            // COMPONENT 1.5: SETTINGS & ONBOARDING WIZARD CARD (500px)
+            // ==========================================================
+            Item {
+                id: settingsCard
+                anchors.bottom: pillContainer.top
+                anchors.bottomMargin: 10
+                anchors.horizontalCenter: parent.horizontalCenter
+                width: 500
+                property real targetHeight: root.isSettingsMode ? 452 : 0
+                height: targetHeight
+                visible: height > 2
+                opacity: root.isSettingsMode ? 1.0 : 0.0
+
+                Behavior on height {
+                    NumberAnimation { duration: 230; easing.type: Easing.OutBack; easing.overshoot: 0.65 }
+                }
+                Behavior on opacity {
+                    NumberAnimation { duration: 170; easing.type: Easing.OutCubic }
+                }
+
+                // Viền bóng mảnh ôm khít bo góc
+                Rectangle {
+                    anchors.fill: parent
+                    anchors.margins: -1
+                    radius: 21
+                    color: "transparent"
+                    border.width: 1
+                    border.color: root.outerRingColor
+                }
+
+                Rectangle {
+                    anchors.fill: parent
+                    radius: 20
+                    color: root.surfaceBg
+                    border.width: 1
+                    border.color: root.borderSubtle
+                    clip: true
+
+                    Behavior on color { ColorAnimation { duration: 180 } }
+
+                    // Viền phản sáng cạnh trên
+                    Rectangle {
+                        anchors.top: parent.top
+                        anchors.left: parent.left
+                        anchors.right: parent.right
+                        anchors.leftMargin: 20
+                        anchors.rightMargin: 20
+                        height: 1
+                        color: root.glassHighlight
+                    }
+
+                    ColumnLayout {
+                        anchors.fill: parent
+                        anchors.leftMargin: 18
+                        anchors.rightMargin: 18
+                        anchors.topMargin: 14
+                        anchors.bottomMargin: 14
+                        spacing: 11
+
+                        // Header: Tiêu đề + nút đóng
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 8
+
+                            Rectangle {
+                                width: 8
+                                height: 8
+                                radius: 4
+                                color: root.isOnboardingFlow ? "#10b981" : "#3b82f6"
+                            }
+
+                            Text {
+                                Layout.fillWidth: true
+                                text: root.isOnboardingFlow
+                                    ? "Chào mừng đến với Voice AI — Thiết lập nhanh"
+                                    : "Tinh chỉnh giao diện & giọng nói"
+                                color: root.textPrimary
+                                font.pixelSize: 14
+                                font.family: "Noto Sans"
+                                font.weight: Font.DemiBold
+                                elide: Text.ElideRight
+                            }
+
+                            Rectangle {
+                                Layout.preferredWidth: 26
+                                Layout.preferredHeight: 26
+                                radius: 13
+                                color: closeSettingsMouse.containsMouse ? root.surfaceHover : "transparent"
+
+                                Text {
+                                    anchors.centerIn: parent
+                                    text: "✕"
+                                    font.pixelSize: 12
+                                    font.family: "Noto Sans"
+                                    color: closeSettingsMouse.containsMouse ? root.textPrimary : root.textDim
+                                }
+
+                                MouseArea {
+                                    id: closeSettingsMouse
+                                    anchors.fill: parent
+                                    hoverEnabled: true
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: root.closeSettingsOverlay(false)
+                                }
+                            }
+                        }
+
+                        // Segmented Control Tab Bar
+                        Rectangle {
+                            Layout.fillWidth: true
+                            Layout.preferredHeight: 34
+                            radius: 11
+                            color: root.segmentTrackBg
+                            border.width: 1
+                            border.color: root.borderControl
+
+                            RowLayout {
+                                anchors.fill: parent
+                                anchors.margins: 3
+                                spacing: 4
+
+                                Repeater {
+                                    model: [
+                                        { idx: 0, label: "Hệ thống" },
+                                        { idx: 1, label: "Giao diện" },
+                                        { idx: 2, label: "Prompt" },
+                                        { idx: 3, label: "Bảo mật" }
+                                    ]
+
+                                    Rectangle {
+                                        required property var modelData
+                                        property bool active: root.settingsStep === modelData.idx
+                                        Layout.fillWidth: true
+                                        Layout.fillHeight: true
+                                        radius: 8
+                                        color: active
+                                            ? root.segmentActiveBg
+                                            : (tabMouse.containsMouse ? root.surfaceHover : "transparent")
+                                        border.width: active ? 1 : 0
+                                        border.color: root.borderSubtle
+
+                                        Behavior on color { ColorAnimation { duration: 130 } }
+
+                                        Text {
+                                            anchors.centerIn: parent
+                                            text: modelData.label
+                                            font.pixelSize: 12
+                                            font.family: "Noto Sans"
+                                            font.weight: active ? Font.DemiBold : Font.Normal
+                                            color: active ? root.textPrimary : root.textMuted
+                                        }
+
+                                        MouseArea {
+                                            id: tabMouse
+                                            anchors.fill: parent
+                                            hoverEnabled: true
+                                            cursorShape: Qt.PointingHandCursor
+                                            onClicked: root.settingsStep = modelData.idx
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Nội dung từng Tab
+                        Item {
+                            Layout.fillWidth: true
+                            Layout.fillHeight: true
+
+                            // ── TAB 0: KIỂM TRA HỆ THỐNG ──
+                            ColumnLayout {
+                                anchors.fill: parent
+                                visible: root.settingsStep === 0
+                                spacing: 8
+
+                                Repeater {
+                                    model: [
+                                        {
+                                            ok: !!root.systemChecks.mic_ok,
+                                            title: "Micro thu âm (PipeWire / ALSA)",
+                                            detail: root.systemChecks.mic_ok ? "Đã nhận nguồn thu mặc định" : "Kiểm tra lại micro đầu vào"
+                                        },
+                                        {
+                                            ok: !!root.systemChecks.tts_ok,
+                                            title: "Giọng đọc ngoại tuyến (Piper TTS)",
+                                            detail: root.systemChecks.tts_ok ? "Sẵn sàng phát âm thanh tiếng Việt" : "Chạy ./setup.sh để cài Piper TTS"
+                                        },
+                                        {
+                                            ok: !!root.systemChecks.ollama_ok,
+                                            title: "Mô hình suy luận cục bộ (Ollama)",
+                                            detail: root.systemChecks.ollama_ok
+                                                ? ("Đang kết nối (" + (root.systemChecks.ollama_model || "qwen3.8:2b") + ")")
+                                                : "Chưa chạy Ollama tại localhost:11434"
+                                        },
+                                        {
+                                            ok: !!root.systemChecks.whisper_gpu,
+                                            title: "Nhận diện giọng nói (Whisper.cpp)",
+                                            detail: root.systemChecks.whisper_gpu ? "Tăng tốc GPU Vulkan đang bật" : "Đang chạy ở chế độ CPU"
+                                        }
+                                    ]
+
+                                    Rectangle {
+                                        required property var modelData
+                                        Layout.fillWidth: true
+                                        Layout.preferredHeight: 50
+                                        radius: 12
+                                        color: root.surfaceButton
+                                        border.width: 1
+                                        border.color: root.borderControl
+
+                                        RowLayout {
+                                            anchors.fill: parent
+                                            anchors.leftMargin: 12
+                                            anchors.rightMargin: 12
+                                            spacing: 11
+
+                                            Rectangle {
+                                                width: 22
+                                                height: 22
+                                                radius: 11
+                                                color: modelData.ok ? root.enrollBg : (root.isDark ? "#78350f" : "#fef3c7")
+
+                                                Text {
+                                                    anchors.centerIn: parent
+                                                    text: modelData.ok ? "✓" : "!"
+                                                    font.pixelSize: 12
+                                                    font.weight: Font.Bold
+                                                    color: modelData.ok ? root.enrollText : (root.isDark ? "#fbbf24" : "#d97706")
+                                                }
+                                            }
+
+                                            ColumnLayout {
+                                                Layout.fillWidth: true
+                                                spacing: 2
+
+                                                Text {
+                                                    text: modelData.title
+                                                    font.pixelSize: 13
+                                                    font.family: "Noto Sans"
+                                                    font.weight: Font.Medium
+                                                    color: root.textPrimary
+                                                }
+                                                Text {
+                                                    text: modelData.detail
+                                                    font.pixelSize: 11
+                                                    font.family: "Noto Sans"
+                                                    color: root.textMuted
+                                                    elide: Text.ElideRight
+                                                    Layout.fillWidth: true
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                Item { Layout.fillHeight: true }
+                            }
+
+                            // ── TAB 1: THEME & GIỌNG ĐỌC + TỐC ĐỘ ──
+                            ColumnLayout {
+                                anchors.fill: parent
+                                visible: root.settingsStep === 1
+                                spacing: 9
+
+                                Text {
+                                    text: "Giao diện hiển thị"
+                                    font.pixelSize: 12
+                                    font.family: "Noto Sans"
+                                    font.weight: Font.Medium
+                                    color: root.textSecondary
+                                }
+
+                                // Theme Segmented Control
+                                Rectangle {
+                                    Layout.fillWidth: true
+                                    Layout.preferredHeight: 36
+                                    radius: 10
+                                    color: root.segmentTrackBg
+                                    border.width: 1
+                                    border.color: root.borderControl
+
+                                    RowLayout {
+                                        anchors.fill: parent
+                                        anchors.margins: 3
+                                        spacing: 4
+
+                                        Repeater {
+                                            model: [
+                                                { id: "auto", label: "Tự động" },
+                                                { id: "light", label: "Sáng" },
+                                                { id: "dark", label: "Tối" }
+                                            ]
+
+                                            Rectangle {
+                                                required property var modelData
+                                                property bool selected: root.themeMode === modelData.id
+                                                Layout.fillWidth: true
+                                                Layout.fillHeight: true
+                                                radius: 7
+                                                color: selected
+                                                    ? root.selectedBg
+                                                    : (themeItemMouse.containsMouse ? root.surfaceHover : "transparent")
+                                                border.width: selected ? 1 : 0
+                                                border.color: root.selectedBorder
+
+                                                Behavior on color { ColorAnimation { duration: 130 } }
+
+                                                Row {
+                                                    anchors.centerIn: parent
+                                                    spacing: 6
+
+                                                    // Mini vector theme icon
+                                                    Rectangle {
+                                                        width: 10
+                                                        height: 10
+                                                        radius: 5
+                                                        anchors.verticalCenter: parent.verticalCenter
+                                                        color: modelData.id === "light"
+                                                            ? "#f59e0b"
+                                                            : (modelData.id === "dark" ? "#3b82f6" : "transparent")
+                                                        border.width: modelData.id === "auto" ? 1.5 : 0
+                                                        border.color: selected ? root.selectedText : root.textMuted
+
+                                                        Rectangle {
+                                                            visible: modelData.id === "auto"
+                                                            anchors.left: parent.left
+                                                            anchors.top: parent.top
+                                                            anchors.bottom: parent.bottom
+                                                            width: 5
+                                                            radius: 4
+                                                            color: selected ? root.selectedText : root.textMuted
+                                                        }
+                                                    }
+
+                                                    Text {
+                                                        text: modelData.label
+                                                        font.pixelSize: 12
+                                                        font.family: "Noto Sans"
+                                                        font.weight: selected ? Font.DemiBold : Font.Normal
+                                                        color: selected ? root.selectedText : root.textMuted
+                                                        anchors.verticalCenter: parent.verticalCenter
+                                                    }
+                                                }
+
+                                                MouseArea {
+                                                    id: themeItemMouse
+                                                    anchors.fill: parent
+                                                    hoverEnabled: true
+                                                    cursorShape: Qt.PointingHandCursor
+                                                    onClicked: root.setThemeModeExplicit(modelData.id)
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    Layout.topMargin: 2
+
+                                    Text {
+                                        Layout.fillWidth: true
+                                        text: "Giọng đọc tiếng Việt"
+                                        font.pixelSize: 12
+                                        font.family: "Noto Sans"
+                                        font.weight: Font.Medium
+                                        color: root.textSecondary
+                                    }
+
+                                    Rectangle {
+                                        Layout.preferredWidth: previewVoiceRow.implicitWidth + 18
+                                        Layout.preferredHeight: 26
+                                        radius: 13
+                                        color: previewMouse.containsMouse ? root.selectedBg : root.surfaceButton
+                                        border.width: 1
+                                        border.color: previewMouse.containsMouse ? root.selectedBorder : root.borderControl
+
+                                        Behavior on color { ColorAnimation { duration: 130 } }
+
+                                        Row {
+                                            id: previewVoiceRow
+                                            anchors.centerIn: parent
+                                            spacing: 5
+
+                                            Text {
+                                                text: "▶"
+                                                font.pixelSize: 9
+                                                color: "#3b82f6"
+                                                anchors.verticalCenter: parent.verticalCenter
+                                            }
+                                            Text {
+                                                text: "Nghe thử"
+                                                font.pixelSize: 11
+                                                font.family: "Noto Sans"
+                                                font.weight: Font.Medium
+                                                color: root.textPrimary
+                                                anchors.verticalCenter: parent.verticalCenter
+                                            }
+                                        }
+
+                                        MouseArea {
+                                            id: previewMouse
+                                            anchors.fill: parent
+                                            hoverEnabled: true
+                                            cursorShape: Qt.PointingHandCursor
+                                            onClicked: root.previewVoiceSpeech()
+                                        }
+                                    }
+                                }
+
+                                // 2-column symmetrical grid cho các giọng đọc
+                                GridLayout {
+                                    Layout.fillWidth: true
+                                    columns: 2
+                                    columnSpacing: 8
+                                    rowSpacing: 6
+
+                                    Repeater {
+                                        model: root.voiceOptions
+
+                                        Rectangle {
+                                            required property var modelData
+                                            property bool selected: root.activeVoiceId === modelData.id
+                                            property string cleanName: (modelData.name || "").replace(/\s*\((?:Nữ|Nam)\)\s*$/i, "")
+                                            property string genderTag: (modelData.name || "").indexOf("(Nam)") >= 0 ? "Nam" : "Nữ"
+                                            Layout.fillWidth: true
+                                            Layout.preferredHeight: 30
+                                            radius: 9
+                                            color: selected
+                                                ? root.selectedBg
+                                                : (voiceMouse.containsMouse ? root.surfaceHover : root.surfaceButton)
+                                            border.width: 1
+                                            border.color: selected
+                                                ? root.selectedBorder
+                                                : (voiceMouse.containsMouse ? root.borderControlHover : root.borderControl)
+
+                                            Behavior on color { ColorAnimation { duration: 130 } }
+
+                                            RowLayout {
+                                                anchors.fill: parent
+                                                anchors.leftMargin: 10
+                                                anchors.rightMargin: 10
+                                                spacing: 6
+
+                                                Rectangle {
+                                                    width: 6
+                                                    height: 6
+                                                    radius: 3
+                                                    color: selected ? "#3b82f6" : root.textDim
+                                                }
+
+                                                Text {
+                                                    Layout.fillWidth: true
+                                                    text: cleanName
+                                                    font.pixelSize: 12
+                                                    font.family: "Noto Sans"
+                                                    font.weight: selected ? Font.DemiBold : Font.Normal
+                                                    color: selected ? root.selectedText : root.textPrimary
+                                                    elide: Text.ElideRight
+                                                }
+
+                                                Text {
+                                                    text: genderTag
+                                                    font.pixelSize: 10
+                                                    font.family: "Noto Sans"
+                                                    color: selected ? root.selectedText : root.textDim
+                                                    opacity: 0.8
+                                                }
+                                            }
+
+                                            MouseArea {
+                                                id: voiceMouse
+                                                anchors.fill: parent
+                                                hoverEnabled: true
+                                                cursorShape: Qt.PointingHandCursor
+                                                onClicked: root.selectVoiceProfile(modelData.id)
+                                            }
+                                        }
+                                    }
+                                }
+
+                                Text {
+                                    Layout.topMargin: 2
+                                    text: "Tốc độ đọc"
+                                    font.pixelSize: 12
+                                    font.family: "Noto Sans"
+                                    font.weight: Font.Medium
+                                    color: root.textSecondary
+                                }
+
+                                // Speed Segmented Control
+                                Rectangle {
+                                    Layout.fillWidth: true
+                                    Layout.preferredHeight: 34
+                                    radius: 10
+                                    color: root.segmentTrackBg
+                                    border.width: 1
+                                    border.color: root.borderControl
+
+                                    RowLayout {
+                                        anchors.fill: parent
+                                        anchors.margins: 3
+                                        spacing: 4
+
+                                        Repeater {
+                                            model: [
+                                                { val: 0.95, label: "Chậm · 0.95x" },
+                                                { val: 1.15, label: "Vừa · 1.15x" },
+                                                { val: 1.35, label: "Nhanh · 1.35x" }
+                                            ]
+
+                                            Rectangle {
+                                                required property var modelData
+                                                property bool selected: Math.abs(root.activeVoiceSpeed - modelData.val) < 0.08
+                                                Layout.fillWidth: true
+                                                Layout.fillHeight: true
+                                                radius: 7
+                                                color: selected
+                                                    ? root.selectedBg
+                                                    : (speedMouse.containsMouse ? root.surfaceHover : "transparent")
+                                                border.width: selected ? 1 : 0
+                                                border.color: root.selectedBorder
+
+                                                Behavior on color { ColorAnimation { duration: 130 } }
+
+                                                Text {
+                                                    anchors.centerIn: parent
+                                                    text: modelData.label
+                                                    font.pixelSize: 12
+                                                    font.family: "Noto Sans"
+                                                    font.weight: selected ? Font.DemiBold : Font.Normal
+                                                    color: selected ? root.selectedText : root.textMuted
+                                                }
+
+                                                MouseArea {
+                                                    id: speedMouse
+                                                    anchors.fill: parent
+                                                    hoverEnabled: true
+                                                    cursorShape: Qt.PointingHandCursor
+                                                    onClicked: root.selectVoiceSpeed(modelData.val)
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                Item { Layout.fillHeight: true }
+                            }
+
+                            // ── TAB 2: FILE SYSTEM PROMPT ──
+                            ColumnLayout {
+                                anchors.fill: parent
+                                visible: root.settingsStep === 2
+                                spacing: 8
+
+                                RowLayout {
+                                    Layout.fillWidth: true
+
+                                    Text {
+                                        Layout.fillWidth: true
+                                        text: "Tệp System Prompt (" + root.systemPromptPath + ")"
+                                        font.pixelSize: 11
+                                        font.family: "Noto Sans"
+                                        color: root.textMuted
+                                        elide: Text.ElideMiddle
+                                    }
+                                }
+
+                                Rectangle {
+                                    Layout.fillWidth: true
+                                    Layout.fillHeight: true
+                                    radius: 12
+                                    color: root.segmentTrackBg
+                                    border.width: 1
+                                    border.color: systemPromptInput.activeFocus ? root.selectedBorder : root.borderControl
+                                    clip: true
+
+                                    Flickable {
+                                        id: promptFlick
+                                        anchors.fill: parent
+                                        anchors.margins: 10
+                                        contentWidth: width
+                                        contentHeight: Math.max(height, systemPromptInput.implicitHeight + 8)
+                                        clip: true
+                                        boundsBehavior: Flickable.StopAtBounds
+
+                                        TextEdit {
+                                            id: systemPromptInput
+                                            width: promptFlick.width
+                                            text: root.systemPromptText
+                                            color: root.textBody
+                                            font.pixelSize: 12
+                                            font.family: "Noto Sans"
+                                            wrapMode: TextEdit.Wrap
+                                            selectByMouse: true
+                                            selectionColor: "#3b82f6"
+
+                                            MouseArea {
+                                                anchors.fill: parent
+                                                cursorShape: Qt.IBeamCursor
+                                                onPressed: (mouse) => {
+                                                    systemPromptInput.forceActiveFocus();
+                                                    root.requestWindowFocus();
+                                                    mouse.accepted = false;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    spacing: 8
+
+                                    Rectangle {
+                                        Layout.preferredWidth: resetPromptLbl.implicitWidth + 20
+                                        Layout.preferredHeight: 30
+                                        radius: 10
+                                        color: resetPromptMouse.containsMouse ? root.surfaceHover : root.surfaceButton
+                                        border.width: 1
+                                        border.color: root.borderControl
+
+                                        Text {
+                                            id: resetPromptLbl
+                                            anchors.centerIn: parent
+                                            text: "↺ Mặc định"
+                                            font.pixelSize: 12
+                                            font.family: "Noto Sans"
+                                            color: root.textSecondary
+                                        }
+
+                                        MouseArea {
+                                            id: resetPromptMouse
+                                            anchors.fill: parent
+                                            hoverEnabled: true
+                                            cursorShape: Qt.PointingHandCursor
+                                            onClicked: root.resetSystemPromptText()
+                                        }
+                                    }
+
+                                    Item { Layout.fillWidth: true }
+
+                                    Rectangle {
+                                        Layout.preferredWidth: savePromptLbl.implicitWidth + 22
+                                        Layout.preferredHeight: 30
+                                        radius: 10
+                                        color: savePromptMouse.containsMouse ? root.selectedBg : root.surfaceButton
+                                        border.width: 1
+                                        border.color: savePromptMouse.containsMouse ? root.selectedBorder : root.borderControl
+
+                                        Text {
+                                            id: savePromptLbl
+                                            anchors.centerIn: parent
+                                            text: "💾 Lưu System Prompt"
+                                            font.pixelSize: 12
+                                            font.family: "Noto Sans"
+                                            font.weight: Font.Medium
+                                            color: root.selectedText
+                                        }
+
+                                        MouseArea {
+                                            id: savePromptMouse
+                                            anchors.fill: parent
+                                            hoverEnabled: true
+                                            cursorShape: Qt.PointingHandCursor
+                                            onClicked: root.saveSystemPromptText(systemPromptInput.text)
+                                        }
+                                    }
+                                }
+                            }
+
+                            // ── TAB 3: BẢO MẬT GIỌNG & NGHE LIÊN TỤC ──
+                            ColumnLayout {
+                                anchors.fill: parent
+                                visible: root.settingsStep === 3
+                                spacing: 9
+
+                                // Bật/tắt chế độ Không tự tắt khi im lặng
+                                Rectangle {
+                                    Layout.fillWidth: true
+                                    Layout.preferredHeight: 54
+                                    radius: 12
+                                    color: root.surfaceButton
+                                    border.width: 1
+                                    border.color: root.alwaysListenFollowup ? root.selectedBorder : root.borderControl
+
+                                    RowLayout {
+                                        anchors.fill: parent
+                                        anchors.leftMargin: 14
+                                        anchors.rightMargin: 14
+                                        spacing: 12
+
+                                        ColumnLayout {
+                                            Layout.fillWidth: true
+                                            spacing: 2
+
+                                            Text {
+                                                text: "Giữ mic nghe liên tục"
+                                                font.pixelSize: 13
+                                                font.family: "Noto Sans"
+                                                font.weight: Font.Medium
+                                                color: root.textPrimary
+                                            }
+                                            Text {
+                                                text: root.alwaysListenFollowup
+                                                    ? "Không tự tắt sau 5.5s im lặng (chỉ dừng khi nói 'tạm biệt')"
+                                                    : "Tự đóng phiên nghe nếu im lặng quá 5.5 giây"
+                                                font.pixelSize: 11
+                                                font.family: "Noto Sans"
+                                                color: root.textMuted
+                                                elide: Text.ElideRight
+                                                Layout.fillWidth: true
+                                            }
+                                        }
+
+                                        // Switch pill
+                                        Rectangle {
+                                            width: 42
+                                            height: 24
+                                            radius: 12
+                                            color: root.alwaysListenFollowup ? "#3b82f6" : root.segmentTrackBg
+                                            border.width: 1
+                                            border.color: root.alwaysListenFollowup ? "#3b82f6" : root.borderControl
+
+                                            Behavior on color { ColorAnimation { duration: 150 } }
+
+                                            Rectangle {
+                                                width: 18
+                                                height: 18
+                                                radius: 9
+                                                y: 2
+                                                x: root.alwaysListenFollowup ? 21 : 3
+                                                color: "#ffffff"
+
+                                                Behavior on x { NumberAnimation { duration: 150; easing.type: Easing.OutCubic } }
+                                            }
+
+                                            MouseArea {
+                                                anchors.fill: parent
+                                                cursorShape: Qt.PointingHandCursor
+                                                onClicked: root.toggleAlwaysListenFollowup()
+                                            }
+                                        }
+                                    }
+                                }
+
+                                Rectangle {
+                                    Layout.fillWidth: true
+                                    Layout.preferredHeight: 74
+                                    radius: 12
+                                    color: root.ownerEnrolled ? root.enrollBg : root.surfaceButton
+                                    border.width: 1
+                                    border.color: root.ownerEnrolled ? "#10b981" : root.borderControl
+
+                                    RowLayout {
+                                        anchors.fill: parent
+                                        anchors.leftMargin: 14
+                                        anchors.rightMargin: 14
+                                        spacing: 12
+
+                                        ColumnLayout {
+                                            Layout.fillWidth: true
+                                            spacing: 3
+
+                                            Text {
+                                                text: root.ownerEnrolled
+                                                    ? "✓ Đã xác minh giọng chủ nhân"
+                                                    : "Chưa đăng ký giọng chủ nhân"
+                                                font.pixelSize: 13
+                                                font.family: "Noto Sans"
+                                                font.weight: Font.DemiBold
+                                                color: root.ownerEnrolled ? root.enrollText : root.textPrimary
+                                            }
+                                            Text {
+                                                text: "Gọi 'Alexa' 5 lần ở khoảng cách ngồi bình thường để trợ lý nhận đúng giọng của bạn."
+                                                font.pixelSize: 11
+                                                font.family: "Noto Sans"
+                                                color: root.textMuted
+                                                wrapMode: Text.WordWrap
+                                                Layout.fillWidth: true
+                                            }
+                                        }
+
+                                        Rectangle {
+                                            Layout.preferredWidth: startEnrollTxt.implicitWidth + 20
+                                            Layout.preferredHeight: 32
+                                            radius: 16
+                                            color: startEnrollMouse.containsMouse ? "#059669" : "#10b981"
+
+                                            Text {
+                                                id: startEnrollTxt
+                                                anchors.centerIn: parent
+                                                text: root.ownerEnrolled ? "Đăng ký lại" : "Bắt đầu ngay"
+                                                font.pixelSize: 12
+                                                font.family: "Noto Sans"
+                                                font.weight: Font.Medium
+                                                color: "#ffffff"
+                                            }
+
+                                            MouseArea {
+                                                id: startEnrollMouse
+                                                anchors.fill: parent
+                                                hoverEnabled: true
+                                                cursorShape: Qt.PointingHandCursor
+                                                onClicked: {
+                                                    root.isSettingsMode = false;
+                                                    root.startVoiceEnrollment();
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                Text {
+                                    text: "Một số câu lệnh bạn có thể thử ngay:"
+                                    font.pixelSize: 12
+                                    font.family: "Noto Sans"
+                                    font.weight: Font.Medium
+                                    color: root.textSecondary
+                                }
+
+                                GridLayout {
+                                    Layout.fillWidth: true
+                                    columns: 2
+                                    columnSpacing: 8
+                                    rowSpacing: 8
+
+                                    Repeater {
+                                        model: [
+                                            "\"Bây giờ là mấy giờ?\"",
+                                            "\"Thông tin máy tính của tôi\"",
+                                            "\"Đặt báo thức 5 phút\"",
+                                            "\"Giao diện sáng / tối\""
+                                        ]
+
+                                        Rectangle {
+                                            required property string modelData
+                                            Layout.fillWidth: true
+                                            Layout.preferredHeight: 34
+                                            radius: 10
+                                            color: root.surfaceButton
+                                            border.width: 1
+                                            border.color: root.borderControl
+
+                                            Text {
+                                                anchors.centerIn: parent
+                                                text: modelData
+                                                font.pixelSize: 12
+                                                font.family: "Noto Sans"
+                                                color: root.textSecondary
+                                            }
+                                        }
+                                    }
+                                }
+
+                                Item { Layout.fillHeight: true }
+                            }
+                        }
+
+                        // Footer điều hướng (Quay lại / Tiếp tục / Hoàn tất)
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 8
+
+                            Rectangle {
+                                Layout.preferredWidth: 88
+                                Layout.preferredHeight: 32
+                                radius: 16
+                                visible: root.settingsStep > 0
+                                color: backMouse.containsMouse ? root.surfaceHover : root.surfaceButton
+                                border.width: 1
+                                border.color: root.borderControl
+
+                                Text {
+                                    anchors.centerIn: parent
+                                    text: "← Quay lại"
+                                    font.pixelSize: 12
+                                    font.family: "Noto Sans"
+                                    color: root.textSecondary
+                                }
+
+                                MouseArea {
+                                    id: backMouse
+                                    anchors.fill: parent
+                                    hoverEnabled: true
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: root.settingsStep = Math.max(0, root.settingsStep - 1)
+                                }
+                            }
+
+                            Item { Layout.fillWidth: true }
+
+                            Rectangle {
+                                Layout.preferredWidth: nextBtnTxt.implicitWidth + 26
+                                Layout.preferredHeight: 32
+                                radius: 16
+                                color: nextBtnMouse.containsMouse ? "#2563eb" : "#3b82f6"
+
+                                Text {
+                                    id: nextBtnTxt
+                                    anchors.centerIn: parent
+                                    text: root.settingsStep < 3
+                                        ? "Tiếp tục →"
+                                        : (root.isOnboardingFlow ? "Bắt đầu sử dụng" : "Hoàn tất")
+                                    font.pixelSize: 12
+                                    font.family: "Noto Sans"
+                                    font.weight: Font.Medium
+                                    color: "#ffffff"
+                                }
+
+                                MouseArea {
+                                    id: nextBtnMouse
+                                    anchors.fill: parent
+                                    hoverEnabled: true
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: {
+                                        if (root.settingsStep < 3) {
+                                            root.settingsStep += 1;
+                                        } else {
+                                            root.closeSettingsOverlay(true);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // ==========================================================
             // COMPONENT 2: SLEEK CAPSULE PILL (430x44 -> 470x80 enroll -> 500x94 chat)
             // ==========================================================
             Item {
@@ -947,7 +2199,7 @@ ShellRoot {
                         if (hovered) {
                             autoCollapseTimer.stop();
                             hideTimer.stop();
-                        } else if (!root.isTextMode && !textInput.activeFocus && textInput.text.trim().length === 0 && root.currentStatus === "idle") {
+                        } else if (!root.isSettingsMode && !root.isTextMode && !textInput.activeFocus && textInput.text.trim().length === 0 && root.currentStatus === "idle") {
                             if (root.isLongAnswer && !root.isCardDismissed) {
                                 autoCollapseTimer.interval = 900;
                                 autoCollapseTimer.restart();
@@ -959,30 +2211,21 @@ ShellRoot {
                 }
 
                 Behavior on width {
-                    NumberAnimation { duration: 200; easing.type: Easing.OutCubic }
+                    NumberAnimation { duration: 220; easing.type: Easing.OutBack; easing.overshoot: 0.7 }
                 }
                 Behavior on height {
-                    NumberAnimation { duration: 200; easing.type: Easing.OutCubic }
+                    NumberAnimation { duration: 220; easing.type: Easing.OutBack; easing.overshoot: 0.7 }
                 }
 
-                // Hào quang viền cực mảnh dịu mắt
+                // Viền bóng mảnh ôm khít bo góc
                 Rectangle {
-                    id: ambientGlow
                     anchors.fill: parent
-                    anchors.margins: -2
-                    radius: root.isTextMode ? 22 : 24
-                    opacity: (root.currentStatus === "listening" || root.isTextMode) ? 0.38 : (root.currentStatus === "idle" ? 0.14 : 0.28)
+                    anchors.margins: -1
+                    radius: root.isTextMode ? 21 : 23
+                    color: "transparent"
+                    border.width: 1
+                    border.color: root.outerRingColor
 
-                    gradient: Gradient {
-                        orientation: Gradient.Horizontal
-                        GradientStop { position: 0.00; color: "#6366f1" }
-                        GradientStop { position: 0.45; color: "#a855f7" }
-                        GradientStop { position: 1.00; color: "#38bdf8" }
-                    }
-
-                    Behavior on opacity {
-                        NumberAnimation { duration: 220 }
-                    }
                     Behavior on radius {
                         NumberAnimation { duration: 200 }
                     }
@@ -993,22 +2236,35 @@ ShellRoot {
                     id: mainBg
                     anchors.fill: parent
                     radius: root.isTextMode ? 20 : 22
-                    color: "#12141c"
+                    color: root.surfaceBg
                     border.width: 1
                     border.color: {
-                        if (root.currentStatus === "enrolling") return "#10b981";
-                        if (root.currentStatus === "listening") return "#b8558c";
-                        if (root.currentStatus === "thinking") return "#6e55b8";
-                        if (root.currentStatus === "speaking") return "#2d89b8";
-                        return "#2a2e40";
+                        if (root.currentStatus === "enrolling") return root.isDark ? "#10b981" : "#059669";
+                        if (root.currentStatus === "listening") return root.isDark ? "#e11d74" : "#db2777";
+                        if (root.currentStatus === "thinking") return root.isDark ? "#8b5cf6" : "#7c3aed";
+                        if (root.currentStatus === "speaking") return root.isDark ? "#0ea5e9" : "#0284c7";
+                        return root.borderSubtle;
                     }
                     clip: true
+
+                    Behavior on color { ColorAnimation { duration: 180 } }
 
                     Behavior on radius {
                         NumberAnimation { duration: 200 }
                     }
                     Behavior on border.color {
                         ColorAnimation { duration: 220 }
+                    }
+
+                    // Viền phản sáng kính mờ phía cạnh trên
+                    Rectangle {
+                        anchors.top: parent.top
+                        anchors.left: parent.left
+                        anchors.right: parent.right
+                        anchors.leftMargin: 18
+                        anchors.rightMargin: 18
+                        height: 1
+                        color: root.glassHighlight
                     }
 
                     // Chuột phải ẩn nhanh
@@ -1050,7 +2306,7 @@ ShellRoot {
                                 Rectangle {
                                     anchors.fill: parent
                                     radius: 14
-                                    color: camMouse.containsMouse ? "#222638" : "transparent"
+                                    color: camMouse.containsMouse ? root.surfaceActionHover : "transparent"
 
                                     Rectangle {
                                         anchors.centerIn: parent
@@ -1059,7 +2315,7 @@ ShellRoot {
                                         radius: 2.5
                                         color: "transparent"
                                         border.width: 1.4
-                                        border.color: camMouse.containsMouse ? "#f8fafc" : "#94a3b8"
+                                        border.color: camMouse.containsMouse ? root.textPrimary : root.textMuted
 
                                         Rectangle {
                                             anchors.centerIn: parent
@@ -1068,7 +2324,7 @@ ShellRoot {
                                             radius: 2.5
                                             color: "transparent"
                                             border.width: 1.3
-                                            border.color: camMouse.containsMouse ? "#f8fafc" : "#94a3b8"
+                                            border.color: camMouse.containsMouse ? root.textPrimary : root.textMuted
                                         }
 
                                         Rectangle {
@@ -1077,7 +2333,7 @@ ShellRoot {
                                             width: 4
                                             height: 2
                                             radius: 0.8
-                                            color: camMouse.containsMouse ? "#f8fafc" : "#94a3b8"
+                                            color: camMouse.containsMouse ? root.textPrimary : root.textMuted
                                         }
                                     }
                                 }
@@ -1123,7 +2379,7 @@ ShellRoot {
                                         if (root.currentStatus === "speaking") return "Đang trả lời...";
                                         return "Sẵn sàng";
                                     }
-                                    color: (root.currentStatus === "idle" && !root.statusText) ? "#94a3b8" : "#e2e8f0"
+                                    color: (root.currentStatus === "idle" && !root.statusText) ? root.textMuted : root.textPrimary
                                     font.pixelSize: 14
                                     font.family: "Noto Sans"
                                     font.weight: Font.Medium
@@ -1188,16 +2444,16 @@ ShellRoot {
                                 Rectangle {
                                     anchors.fill: parent
                                     radius: 13
-                                    color: stopMouse.containsMouse ? "#33ef4444" : "#1aef4444"
+                                    color: stopMouse.containsMouse ? root.stopBgHover : root.stopBg
                                     border.width: 1
-                                    border.color: "#ccef4444"
+                                    border.color: root.isDark ? "#ccef4444" : "#99dc2626"
 
                                     Rectangle {
                                         anchors.centerIn: parent
                                         width: 8
                                         height: 8
                                         radius: 1.5
-                                        color: "#f87171"
+                                        color: root.stopText
                                     }
                                 }
 
@@ -1219,16 +2475,16 @@ ShellRoot {
                                 Rectangle {
                                     anchors.fill: parent
                                     radius: 13
-                                    color: plusMouse.containsMouse ? "#252938" : "transparent"
+                                    color: plusMouse.containsMouse ? root.surfaceHover : "transparent"
                                     border.width: 1
-                                    border.color: plusMouse.containsMouse ? "#64748b" : "#32374c"
+                                    border.color: plusMouse.containsMouse ? root.borderControlHover : root.borderControl
 
                                     Text {
                                         anchors.centerIn: parent
                                         text: "+"
                                         font.pixelSize: 16
                                         font.family: "Noto Sans"
-                                        color: plusMouse.containsMouse ? "#ffffff" : "#cbd5e1"
+                                        color: plusMouse.containsMouse ? root.textPrimary : root.textSecondary
                                         y: -1
                                     }
                                 }
@@ -1284,7 +2540,7 @@ ShellRoot {
                                     anchors.leftMargin: 2
                                     anchors.rightMargin: 2
                                     verticalAlignment: TextInput.AlignVCenter
-                                    color: "#f1f5f9"
+                                    color: root.textPrimary
                                     font.pixelSize: 14
                                     font.family: "Noto Sans"
                                     selectionColor: "#3b82f6"
@@ -1366,9 +2622,9 @@ ShellRoot {
                                     Layout.preferredHeight: 28
                                     Layout.preferredWidth: deepRow.implicitWidth + 18
                                     radius: 14
-                                    color: root.isDeepThinking ? "#2e2a6e" : "#1c1f2b"
+                                    color: root.isDeepThinking ? root.deepBg : root.surfaceButton
                                     border.width: 1
-                                    border.color: root.isDeepThinking ? "#818cf8" : (deepMouse.containsMouse ? "#475569" : "#2a2f42")
+                                    border.color: root.isDeepThinking ? root.deepBorder : (deepMouse.containsMouse ? root.borderControlHover : root.borderControl)
 
                                     Behavior on color { ColorAnimation { duration: 150 } }
 
@@ -1382,7 +2638,7 @@ ShellRoot {
                                             height: 6
                                             radius: 3
                                             anchors.verticalCenter: parent.verticalCenter
-                                            color: root.isDeepThinking ? "#a5b4fc" : "#64748b"
+                                            color: root.isDeepThinking ? root.deepDot : root.textDim
                                         }
 
                                         Text {
@@ -1390,7 +2646,7 @@ ShellRoot {
                                             font.pixelSize: 12
                                             font.family: "Noto Sans"
                                             font.weight: root.isDeepThinking ? Font.Medium : Font.Normal
-                                            color: root.isDeepThinking ? "#e0e7ff" : "#94a3b8"
+                                            color: root.isDeepThinking ? root.deepText : root.textMuted
                                         }
                                     }
 
@@ -1408,9 +2664,9 @@ ShellRoot {
                                     Layout.preferredHeight: 28
                                     Layout.preferredWidth: 28
                                     radius: 14
-                                    color: snapMouse.containsMouse ? "#252938" : "#1c1f2b"
+                                    color: snapMouse.containsMouse ? root.surfaceHover : root.surfaceButton
                                     border.width: 1
-                                    border.color: snapMouse.containsMouse ? "#475569" : "#2a2f42"
+                                    border.color: snapMouse.containsMouse ? root.borderControlHover : root.borderControl
 
                                     Rectangle {
                                         anchors.centerIn: parent
@@ -1419,7 +2675,7 @@ ShellRoot {
                                         radius: 2
                                         color: "transparent"
                                         border.width: 1.3
-                                        border.color: snapMouse.containsMouse ? "#e2e8f0" : "#94a3b8"
+                                        border.color: snapMouse.containsMouse ? root.textPrimary : root.textMuted
 
                                         Rectangle {
                                             anchors.centerIn: parent
@@ -1428,7 +2684,7 @@ ShellRoot {
                                             radius: 2
                                             color: "transparent"
                                             border.width: 1.2
-                                            border.color: snapMouse.containsMouse ? "#e2e8f0" : "#94a3b8"
+                                            border.color: snapMouse.containsMouse ? root.textPrimary : root.textMuted
                                         }
                                     }
 
@@ -1447,10 +2703,10 @@ ShellRoot {
                                     Layout.preferredWidth: enrollBtnRow.implicitWidth + 16
                                     radius: 14
                                     color: enrollBtnMouse.containsMouse
-                                        ? (root.ownerEnrolled ? "#16382b" : "#252938")
-                                        : (root.ownerEnrolled ? "#102820" : "#1c1f2b")
+                                        ? (root.ownerEnrolled ? root.enrollBgHover : root.surfaceHover)
+                                        : (root.ownerEnrolled ? root.enrollBg : root.surfaceButton)
                                     border.width: 1
-                                    border.color: root.ownerEnrolled ? "#10b981" : (enrollBtnMouse.containsMouse ? "#475569" : "#2a2f42")
+                                    border.color: root.ownerEnrolled ? "#10b981" : (enrollBtnMouse.containsMouse ? root.borderControlHover : root.borderControl)
 
                                     Row {
                                         id: enrollBtnRow
@@ -1462,7 +2718,7 @@ ShellRoot {
                                             height: 6
                                             radius: 3
                                             anchors.verticalCenter: parent.verticalCenter
-                                            color: root.ownerEnrolled ? "#34d399" : "#94a3b8"
+                                            color: root.ownerEnrolled ? (root.isDark ? "#34d399" : "#059669") : root.textMuted
                                         }
 
                                         Text {
@@ -1470,7 +2726,7 @@ ShellRoot {
                                             font.pixelSize: 12
                                             font.family: "Noto Sans"
                                             font.weight: root.ownerEnrolled ? Font.Medium : Font.Normal
-                                            color: root.ownerEnrolled ? "#a7f3d0" : "#94a3b8"
+                                            color: root.ownerEnrolled ? root.enrollText : root.textMuted
                                         }
                                     }
 
@@ -1483,21 +2739,85 @@ ShellRoot {
                                     }
                                 }
 
+                                // Nút chuyển theme Sáng / Tối / Tự động
+                                Rectangle {
+                                    Layout.preferredHeight: 28
+                                    Layout.preferredWidth: themeChipRow.implicitWidth + 14
+                                    radius: 14
+                                    color: themeChipMouse.containsMouse ? root.surfaceHover : root.surfaceButton
+                                    border.width: 1
+                                    border.color: themeChipMouse.containsMouse ? root.borderControlHover : root.borderControl
+
+                                    Row {
+                                        id: themeChipRow
+                                        anchors.centerIn: parent
+                                        spacing: 4
+
+                                        Text {
+                                            text: root.themeMode === "light" ? "☀" : (root.themeMode === "dark" ? "☾" : "◐")
+                                            font.pixelSize: 11
+                                            font.family: "Noto Sans"
+                                            color: root.textPrimary
+                                            anchors.verticalCenter: parent.verticalCenter
+                                        }
+
+                                        Text {
+                                            text: root.themeMode === "light" ? "Sáng" : (root.themeMode === "dark" ? "Tối" : "Tự động")
+                                            font.pixelSize: 11
+                                            font.family: "Noto Sans"
+                                            color: root.textMuted
+                                            anchors.verticalCenter: parent.verticalCenter
+                                        }
+                                    }
+
+                                    MouseArea {
+                                        id: themeChipMouse
+                                        anchors.fill: parent
+                                        hoverEnabled: true
+                                        cursorShape: Qt.PointingHandCursor
+                                        onClicked: root.cycleThemeMode()
+                                    }
+                                }
+
                                 Item { Layout.fillWidth: true }
+
+                                // Mở bảng Cài đặt / Tinh chỉnh nhanh
+                                Rectangle {
+                                    Layout.preferredWidth: 26
+                                    Layout.preferredHeight: 26
+                                    radius: 13
+                                    color: openGearMouse.containsMouse ? root.surfaceHover : "transparent"
+
+                                    Text {
+                                        anchors.centerIn: parent
+                                        text: "⚙"
+                                        font.pixelSize: 13
+                                        font.family: "Noto Sans"
+                                        color: openGearMouse.containsMouse ? root.textPrimary : root.textMuted
+                                    }
+
+                                    MouseArea {
+                                        id: openGearMouse
+                                        anchors.fill: parent
+                                        hoverEnabled: true
+                                        cursorShape: Qt.PointingHandCursor
+                                        onClicked: root.openSettingsOverlay(false)
+                                    }
+                                }
 
                                 // Đóng ô nhập
                                 Rectangle {
                                     Layout.preferredWidth: 26
                                     Layout.preferredHeight: 26
                                     radius: 13
-                                    color: closeMouse.containsMouse ? "#252938" : "transparent"
+                                    color: closeMouse.containsMouse ? root.surfaceHover : "transparent"
 
                                     Text {
                                         anchors.centerIn: parent
                                         text: "✕"
                                         font.pixelSize: 12
                                         font.family: "Noto Sans"
-                                        color: closeMouse.containsMouse ? "#f8fafc" : "#64748b"
+                                        color: closeMouse.containsMouse ? root.textPrimary : root.textDim
                                     }
 
                                     MouseArea {
@@ -1516,7 +2836,7 @@ ShellRoot {
                                     Layout.preferredHeight: 28
                                     radius: 14
                                     property bool canSend: textInput.text.trim().length > 0
-                                    color: canSend ? (sendMouse.containsMouse ? "#2563eb" : "#3b82f6") : "#1f2433"
+                                    color: canSend ? (sendMouse.containsMouse ? "#2563eb" : "#3b82f6") : root.sendDisabledBg
 
                                     Behavior on color { ColorAnimation { duration: 150 } }
 
@@ -1526,7 +2846,7 @@ ShellRoot {
                                         font.pixelSize: 15
                                         font.family: "Noto Sans"
                                         font.weight: Font.Bold
-                                        color: sendBtn.canSend ? "#ffffff" : "#64748b"
+                                        color: sendBtn.canSend ? "#ffffff" : root.textDim
                                     }
 
                                     MouseArea {
@@ -1582,7 +2902,7 @@ ShellRoot {
                                 Text {
                                     Layout.fillWidth: true
                                     text: root.statusText && root.statusText.length > 0 ? root.statusText : "Đăng ký giọng chủ nhân"
-                                    color: "#f8fafc"
+                                    color: root.textPrimary
                                     font.pixelSize: 14
                                     font.family: "Noto Sans"
                                     font.weight: Font.Medium
@@ -1593,14 +2913,14 @@ ShellRoot {
                                     Layout.preferredWidth: 22
                                     Layout.preferredHeight: 22
                                     radius: 11
-                                    color: cancelEnrollMouse.containsMouse ? "#252938" : "transparent"
+                                    color: cancelEnrollMouse.containsMouse ? root.surfaceHover : "transparent"
 
                                     Text {
                                         anchors.centerIn: parent
                                         text: "✕"
                                         font.pixelSize: 11
                                         font.family: "Noto Sans"
-                                        color: cancelEnrollMouse.containsMouse ? "#f8fafc" : "#64748b"
+                                        color: cancelEnrollMouse.containsMouse ? root.textPrimary : root.textDim
                                     }
 
                                     MouseArea {
@@ -1616,7 +2936,7 @@ ShellRoot {
                             Text {
                                 Layout.fillWidth: true
                                 text: root.subText && root.subText.length > 0 ? root.subText : "Hãy gọi 'Alexa' rõ ràng ở khoảng cách ngồi bình thường"
-                                color: "#94a3b8"
+                                color: root.textMuted
                                 font.pixelSize: 12
                                 font.family: "Noto Sans"
                                 elide: Text.ElideRight
@@ -1638,7 +2958,7 @@ ShellRoot {
                                         Layout.fillWidth: true
                                         Layout.preferredHeight: 6
                                         radius: 3
-                                        color: isDone ? "#10b981" : (isActive ? "#34d399" : "#252a3a")
+                                        color: isDone ? "#10b981" : (isActive ? "#34d399" : root.borderControl)
                                         opacity: isActive ? 0.92 : (isDone ? 1.0 : 0.65)
 
                                         Behavior on color {
@@ -1649,7 +2969,7 @@ ShellRoot {
 
                                 Text {
                                     text: Math.min(root.enrollTotal, Math.max(0, root.enrollStep - 1)) + "/" + root.enrollTotal
-                                    color: "#a7f3d0"
+                                    color: root.enrollText
                                     font.pixelSize: 11
                                     font.family: "Noto Sans"
                                     font.weight: Font.Medium

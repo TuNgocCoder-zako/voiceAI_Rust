@@ -179,6 +179,8 @@ fn resolve_model_file(filename: &str) -> Option<PathBuf> {
     let candidates = [
         base_dir.join("models/piper").join(filename),
         home.join("Projects/rust/voice-ai/models/piper").join(filename),
+        home.join(".local/share/voice-ai/models/piper").join(filename),
+        PathBuf::from("/usr/share/voice-ai/models/piper").join(filename),
         home.join("Projects/python/voice-ai/models/piper").join(filename),
     ];
     candidates.into_iter().find(|p| p.exists())
@@ -195,7 +197,7 @@ fn find_profile_by_id(id: &str) -> Option<&'static VoiceProfile> {
     VOICE_PROFILES.iter().find(|p| p.id == id)
 }
 
-fn active_profile_and_speed() -> (&'static VoiceProfile, f32) {
+pub fn active_profile_and_speed() -> (&'static VoiceProfile, f32) {
     let prefs = GLOBAL_VOICE_PREFS.read().unwrap().clone();
     let avail = available_voice_profiles();
     let profile = avail
@@ -211,7 +213,10 @@ fn match_voice_profile_query<'a>(
     query: &str,
     avail: &[&'a VoiceProfile],
 ) -> Option<&'a VoiceProfile> {
-    let q = query.to_lowercase();
+    let q = query.trim().to_lowercase();
+    if let Some(&exact) = avail.iter().find(|p| p.id.eq_ignore_ascii_case(&q)) {
+        return Some(exact);
+    }
     let direct_id = if q.contains("ngọc lan") || q.contains("ngoc_lan") || q.contains("mặc định")
     {
         Some("ngoc_lan")
@@ -370,8 +375,22 @@ impl PiperTts {
             .map(PathBuf::from)
             .filter(|p| p.exists());
 
-        let espeak_data = home.join(".local/lib/piper/espeak-ng-data");
-        let piper_bin = home.join(".local/bin/piper");
+        let espeak_data = [
+            home.join(".local/lib/piper/espeak-ng-data"),
+            PathBuf::from("/usr/lib/voice-ai/piper/espeak-ng-data"),
+            PathBuf::from("/usr/share/voice-ai/piper/espeak-ng-data"),
+        ]
+        .into_iter()
+        .find(|p| p.exists())
+        .unwrap_or_else(|| home.join(".local/lib/piper/espeak-ng-data"));
+        let piper_bin = [
+            home.join(".local/bin/piper"),
+            PathBuf::from("/usr/lib/voice-ai/piper/piper"),
+            PathBuf::from("/usr/bin/piper"),
+        ]
+        .into_iter()
+        .find(|p| p.exists())
+        .unwrap_or_else(|| home.join(".local/bin/piper"));
 
         Self {
             override_model_path,

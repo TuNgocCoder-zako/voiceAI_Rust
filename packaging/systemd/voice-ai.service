@@ -1,0 +1,18 @@
+[Unit]
+Description=Voice AI Assistant Daemon (Rust Core v3.5.0)
+After=graphical-session.target pipewire.service pipewire-pulse.service wireplumber.service
+Wants=pipewire.service wireplumber.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/ai-assistant-rs
+Restart=always
+RestartSec=3
+Environment=PATH=%h/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+Environment=AI_ASSISTANT_PORCUPINE_SENSITIVITY=0.65
+PassEnvironment=WAYLAND_DISPLAY DISPLAY XDG_CURRENT_DESKTOP XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS XAUTHORITY OLLAMA_HOST
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=graphical-session.target

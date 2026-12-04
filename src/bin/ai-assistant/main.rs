@@ -77,6 +77,145 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         platform::focus_overlay_window();
         return Ok(());
     }
+    if args.settings {
+        if let Ok(resp) = send_ipc_command(&config.socket_path, "settings", None).await {
+            println!("⚙️ {}", resp.message.unwrap_or_else(|| "Đã mở Cài đặt Overlay.".to_string()));
+        } else {
+            eprintln!("⚠️ Trợ lý chưa chạy nền. Hãy chạy 'systemctl --user start voice-ai' trước.");
+        }
+        return Ok(());
+    }
+    if args.onboarding {
+        if let Ok(resp) = send_ipc_command(&config.socket_path, "onboarding", None).await {
+            println!("✨ {}", resp.message.unwrap_or_else(|| "Đã mở Thiết lập lần đầu.".to_string()));
+        } else {
+            eprintln!("⚠️ Trợ lý chưa chạy nền. Hãy chạy 'systemctl --user start voice-ai' trước.");
+        }
+        return Ok(());
+    }
+    if args.complete_onboarding {
+        voice_ai::core::state::set_onboarding_completed(true);
+        let _ = send_ipc_command(&config.socket_path, "complete_onboarding", None).await;
+        return Ok(());
+    }
+    if let Some(voice_q) = args.set_voice {
+        if config.socket_path.exists() {
+            if let Ok(resp) = send_ipc_command(&config.socket_path, "set_voice", Some(voice_q.clone())).await {
+                if let Some(msg) = resp.message {
+                    println!("🗣️ {}", msg);
+                    return Ok(());
+                }
+            }
+        }
+        match voice_ai::speech::set_voice_by_query(&voice_q) {
+            Ok(msg) => println!("🗣️ {}", msg),
+            Err(e) => eprintln!("❌ {}", e),
+        }
+        return Ok(());
+    }
+    if let Some(speed) = args.set_speed {
+        if config.socket_path.exists() {
+            if let Ok(resp) =
+                send_ipc_command(&config.socket_path, "set_speed", Some(format!("{:.2}", speed))).await
+            {
+                if let Some(msg) = resp.message {
+                    println!("⏱️ {}", msg);
+                    return Ok(());
+                }
+            }
+        }
+        println!("⏱️ {}", voice_ai::speech::set_voice_speed(speed));
+        return Ok(());
+    }
+    if let Some(sp) = args.set_system_prompt {
+        if config.socket_path.exists() {
+            if let Ok(resp) =
+                send_ipc_command(&config.socket_path, "set_system_prompt", Some(sp.clone())).await
+            {
+                if let Some(msg) = resp.message {
+                    println!("📝 {}", msg);
+                    return Ok(());
+                }
+            }
+        }
+        match voice_ai::ai::ollama::save_custom_system_prompt(&sp) {
+            Ok(msg) => println!("📝 {}", msg),
+            Err(e) => eprintln!("❌ {}", e),
+        }
+        return Ok(());
+    }
+    if args.reset_system_prompt {
+        if config.socket_path.exists() {
+            if let Ok(resp) =
+                send_ipc_command(&config.socket_path, "reset_system_prompt", None).await
+            {
+                if let Some(msg) = resp.message {
+                    println!("↺ {}", msg);
+                    return Ok(());
+                }
+            }
+        }
+        match voice_ai::ai::ollama::reset_custom_system_prompt() {
+            Ok(msg) => println!("↺ {}", msg),
+            Err(e) => eprintln!("❌ {}", e),
+        }
+        return Ok(());
+    }
+    if let Some(al) = args.always_listen {
+        if config.socket_path.exists() {
+            if let Ok(resp) =
+                send_ipc_command(&config.socket_path, "always_listen", Some(al.clone())).await
+            {
+                if let Some(msg) = resp.message {
+                    println!("🎙️ {}", msg);
+                    return Ok(());
+                }
+            }
+        }
+        let req = al.trim();
+        if !req.eq_ignore_ascii_case("status") {
+            let next = if req.eq_ignore_ascii_case("on") || req == "1" || req.eq_ignore_ascii_case("true") {
+                true
+            } else if req.eq_ignore_ascii_case("off") || req == "0" || req.eq_ignore_ascii_case("false") {
+                false
+            } else {
+                !voice_ai::core::state::is_always_listen_followup()
+            };
+            voice_ai::core::state::set_always_listen_followup(next);
+        }
+        println!(
+            "🎙️ Giữ mic nghe liên tục: {}",
+            if voice_ai::core::state::is_always_listen_followup() { "ĐANG BẬT" } else { "ĐÃ TẮT" }
+        );
+        return Ok(());
+    }
+    if let Some(theme_arg) = args.theme {
+        if config.socket_path.exists() {
+            if let Ok(resp) =
+                send_ipc_command(&config.socket_path, "theme", Some(theme_arg.clone())).await
+            {
+                if let Some(msg) = resp.message {
+                    println!("🎨 {}", msg);
+                    return Ok(());
+                }
+            }
+        }
+        let req = theme_arg.trim();
+        if req.eq_ignore_ascii_case("status") || req.is_empty() {
+            let mode = voice_ai::core::state::get_global_theme_mode();
+            let eff = voice_ai::core::state::resolve_effective_theme(mode);
+            println!("🎨 Giao diện hiện tại: {} (đang hiển thị: {})", mode.label_vi(), eff);
+        } else if req.eq_ignore_ascii_case("toggle") || req.eq_ignore_ascii_case("next") {
+            let (mode, eff) = voice_ai::core::state::cycle_global_theme_mode();
+            println!("🎨 Đã chuyển giao diện sang chế độ {} ({}).", mode.label_vi(), eff);
+        } else if let Some(mode) = voice_ai::core::state::ThemeMode::from_str_lossy(req) {
+            let eff = voice_ai::core::state::set_global_theme_mode(mode);
+            println!("🎨 Đã chuyển giao diện sang chế độ {} ({}).", mode.label_vi(), eff);
+        } else {
+            eprintln!("❌ Chế độ giao diện '{}' không hợp lệ (dùng: auto, light, dark, toggle, status).", req);
+        }
+        return Ok(());
+    }
     if args.voice_status {
         if config.socket_path.exists() {
             if let Ok(resp) = send_ipc_command(&config.socket_path, "voice_status", None).await {

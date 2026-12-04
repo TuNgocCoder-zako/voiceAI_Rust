@@ -13,6 +13,28 @@ PROFILE_PATH="${AI_ASSISTANT_OWNER_PROFILE:-${XDG_DATA_HOME:-${HOME}/.local/shar
 FORCE_ENROLL=0
 SKIP_ENROLL=0
 ONLY_VERIFY=0
+SKIP_OLLAMA=0
+INTERNET_STATUS=""
+
+cleanup_temp_files() {
+    find "${REPO_DIR}/models" -name '*.part' -delete 2>/dev/null || true
+    rm -f /tmp/piper_linux_*.tar.gz 2>/dev/null || true
+}
+trap cleanup_temp_files EXIT INT TERM
+
+has_internet() {
+    if [[ -n "$INTERNET_STATUS" ]]; then
+        [[ "$INTERNET_STATUS" == "1" ]]
+        return
+    fi
+    if curl -fsI --connect-timeout 3 --max-time 5 https://github.com >/dev/null 2>&1 \
+        || curl -fsI --connect-timeout 3 --max-time 5 https://huggingface.co >/dev/null 2>&1; then
+        INTERNET_STATUS="1"
+        return 0
+    fi
+    INTERNET_STATUS="0"
+    return 1
+}
 
 for arg in "$@"; do
     case "$arg" in
@@ -26,13 +48,17 @@ for arg in "$@"; do
         --no-enroll)
             SKIP_ENROLL=1
             ;;
+        --no-ollama)
+            SKIP_OLLAMA=1
+            ;;
         -h|--help)
             cat <<'EOF'
 Cách dùng ./setup.sh:
-  ./setup.sh              Cài đặt đầy đủ (tải model thiếu, build release, cài service) và xác minh giọng nói lần đầu
+  ./setup.sh              Cài đặt đầy đủ (Rust, Ollama+qwen3.8:2b, Piper, model thiếu, build release, service)
   ./setup.sh enroll       Đăng ký / ghi đè lại hồ sơ giọng nói chủ nhân (5 lần gọi 'Alexa')
   ./setup.sh --only-verify Chỉ mở bước xác minh giọng nói nếu đã build sẵn
   ./setup.sh --no-enroll  Chỉ cài đặt/build/cập nhật dịch vụ, bỏ qua bước thu âm ngay
+  ./setup.sh --no-ollama  Bỏ qua bước tự cài Ollama & tải model qwen3.8:2b
 EOF
             exit 0
             ;;
@@ -52,13 +78,29 @@ fi
 
 echo "=== Voice AI Assistant — Cài đặt & Xác minh giọng nói chủ nhân ==="
 
-if ! command -v cargo >/dev/null 2>&1; then
-    echo "❌ Không tìm thấy 'cargo'. Vui lòng cài Rust (https://rustup.rs) trước." >&2
+if ! command -v curl >/dev/null 2>&1; then
+    echo "❌ Thiếu 'curl'. Trên Ubuntu/Debian hãy chạy trước: sudo apt update && sudo apt install -y curl" >&2
     exit 1
 fi
 
+[[ -f "${HOME}/.cargo/env" ]] && source "${HOME}/.cargo/env"
+if ! command -v cargo >/dev/null 2>&1; then
+    if ! has_internet; then
+        echo "❌ Máy chưa cài Rust (cargo) và đang không có kết nối internet." >&2
+        echo "   Hãy kết nối mạng rồi chạy lại ./setup.sh để tự động cài Rust." >&2
+        exit 1
+    fi
+    echo "⬇️  Chưa thấy Rust (cargo) — đang tự động cài đặt qua rustup..."
+    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+    [[ -f "${HOME}/.cargo/env" ]] && source "${HOME}/.cargo/env"
+    if ! command -v cargo >/dev/null 2>&1; then
+        echo "❌ Cài Rust thất bại hoặc chưa nạp PATH (~/.cargo/bin). Hãy mở lại terminal hoặc kiểm tra https://rustup.rs." >&2
+        exit 1
+    fi
+    echo "✅ Đã cài Rust ($(cargo --version))"
+fi
+
 MISSING_PKGS=()
-command -v curl >/dev/null 2>&1 || MISSING_PKGS+=("curl")
 command -v cmake >/dev/null 2>&1 || MISSING_PKGS+=("cmake")
 command -v pkg-config >/dev/null 2>&1 || MISSING_PKGS+=("pkg-config")
 (command -v cc >/dev/null 2>&1 || command -v gcc >/dev/null 2>&1) || MISSING_PKGS+=("build-essential")
@@ -72,6 +114,54 @@ if (( ${#MISSING_PKGS[@]} > 0 )); then
     exit 1
 fi
 
+ensure_ollama_and_model() {
+    if [[ "$SKIP_OLLAMA" -eq 1 ]]; then
+        return 0
+    fi
+    if ! command -v ollama >/dev/null 2>&1; then
+        if ! has_internet; then
+            echo "⚠️ Đang offline và chưa có Ollama — bỏ qua cài Ollama (có mạng chạy lại ./setup.sh để bổ sung)." >&2
+            return 0
+        fi
+        echo "⬇️  Chưa thấy Ollama — đang tải & cài đặt Ollama..."
+        if ! curl -fsSL https://ollama.com/install.sh | sh; then
+            echo "⚠️ Không thể tự cài Ollama lúc này. Bạn có thể cài sau tại https://ollama.com rồi chạy: ollama pull qwen3.8:2b" >&2
+            return 0
+        fi
+    fi
+
+    if ! curl -sf http://127.0.0.1:11434/api/tags >/dev/null 2>&1; then
+        echo "🚀 Đang khởi động dịch vụ Ollama cục bộ..."
+        if command -v systemctl >/dev/null 2>&1 && systemctl list-unit-files ollama.service >/dev/null 2>&1; then
+            systemctl start ollama 2>/dev/null || sudo systemctl start ollama 2>/dev/null || true
+        fi
+        if ! curl -sf http://127.0.0.1:11434/api/tags >/dev/null 2>&1; then
+            nohup ollama serve >/tmp/ollama-serve.log 2>&1 &
+        fi
+        for _ in 1 2 3 4 5 6 7 8; do
+            if curl -sf http://127.0.0.1:11434/api/tags >/dev/null 2>&1; then
+                break
+            fi
+            sleep 1
+        done
+    fi
+
+    if curl -sf http://127.0.0.1:11434/api/tags >/dev/null 2>&1; then
+        if ! ollama list 2>/dev/null | grep -qE '^qwen3\.8:2b\b'; then
+            if ! has_internet; then
+                echo "⚠️ Đang offline — chưa tải được model qwen3.8:2b (khi có mạng chạy lại ./setup.sh hoặc 'ollama pull qwen3.8:2b')." >&2
+                return 0
+            fi
+            echo "⬇️  Đang tải model Ollama mặc định (qwen3.8:2b ~2.1 GB)..."
+            ollama pull qwen3.8:2b || echo "⚠️ Tải qwen3.8:2b thất bại; hãy thử lại sau: ollama pull qwen3.8:2b" >&2
+        else
+            echo "✅ Đã có sẵn Ollama & model qwen3.8:2b."
+        fi
+    else
+        echo "⚠️ Ollama chưa phản hồi ở cổng 11434; hãy chạy 'ollama serve' rồi 'ollama pull qwen3.8:2b'." >&2
+    fi
+}
+
 install_piper_if_missing() {
     local piper_bin="${LOCAL_BIN}/piper"
     local piper_dir="${HOME}/.local/lib/piper"
@@ -81,6 +171,10 @@ install_piper_if_missing() {
     if [[ -x "${piper_dir}/piper" && -d "${piper_dir}/espeak-ng-data" ]]; then
         mkdir -p "$LOCAL_BIN"
         ln -sf "${piper_dir}/piper" "$piper_bin"
+        return 0
+    fi
+    if ! has_internet; then
+        echo "⚠️ Đang offline và chưa có Piper TTS — bỏ qua tải Piper (trợ lý vẫn chạy, chỉ chưa phát âm thanh cho đến khi có mạng)." >&2
         return 0
     fi
     local arch_raw
@@ -145,15 +239,25 @@ download_if_missing() {
     if [[ -s "$dest" ]]; then
         return 0
     fi
+    if ! has_internet; then
+        echo "❌ Thiếu mô hình bắt buộc '$(basename "$dest")' tại '$dest' nhưng máy đang không có kết nối internet." >&2
+        echo "   Hãy kết nối mạng rồi chạy lại ./setup.sh." >&2
+        exit 1
+    fi
     mkdir -p "$(dirname "$dest")"
     local tmp="${dest}.part"
     echo "⬇️  Đang tải $(basename "$dest")..."
-    curl -fL --retry 3 --retry-delay 2 --progress-bar "$url" -o "$tmp"
+    if ! curl -fL --retry 3 --retry-delay 2 --progress-bar "$url" -o "$tmp"; then
+        rm -f "$tmp"
+        echo "❌ Tải '$(basename "$dest")' thất bại (có thể do mất mạng). Hãy chạy lại ./setup.sh khi kết nối ổn định." >&2
+        exit 1
+    fi
     mv -f "$tmp" "$dest"
 }
 
-echo "1/5 Kiểm tra công cụ TTS & các mô hình AI cục bộ..."
+echo "1/5 Kiểm tra Rust, Ollama, TTS & các mô hình AI cục bộ..."
 install_piper_if_missing
+ensure_ollama_and_model
 download_if_missing \
     "https://github.com/snakers4/silero-vad/raw/master/src/silero_vad/data/silero_vad.onnx" \
     "models/vad/silero_vad.onnx"
@@ -186,16 +290,32 @@ fi
 
 echo "2/5 Biên dịch bản phát hành (release)..."
 HAS_VULKAN_BUILD=0
+CARGO_FEATURES_ARGS=()
 if command -v glslc >/dev/null 2>&1 && (pkg-config --exists vulkan 2>/dev/null || [[ -f /usr/include/vulkan/vulkan.h ]]); then
     HAS_VULKAN_BUILD=1
-fi
-
-if [[ "$HAS_VULKAN_BUILD" -eq 1 ]]; then
-    cargo build --release --bin ai-assistant
 else
     echo "ℹ️ Chưa có Vulkan SDK (glslc / libvulkan-dev) — tự động biên dịch Whisper ở chế độ CPU."
     echo "   (Nếu muốn tăng tốc GPU Vulkan sau này: sudo apt install -y libvulkan-dev glslc)"
-    cargo build --release --bin ai-assistant --no-default-features --features porcupine
+    CARGO_FEATURES_ARGS=(--no-default-features --features porcupine)
+fi
+
+if ! has_internet; then
+    echo "ℹ️ Đang ngoại tuyến — biên dịch Cargo bằng cache cục bộ (--offline)..."
+    if ! cargo build --offline --release --bin ai-assistant "${CARGO_FEATURES_ARGS[@]}"; then
+        echo "❌ Không có internet và thiếu cache crates Cargo để biên dịch offline. Hãy kết nối mạng rồi chạy lại ./setup.sh." >&2
+        exit 1
+    fi
+elif ! cargo build --release --bin ai-assistant "${CARGO_FEATURES_ARGS[@]}"; then
+    if ! curl -fsI --connect-timeout 2 --max-time 3 https://crates.io >/dev/null 2>&1; then
+        echo "⚠️ Kết nối mạng vừa gián đoạn — thử biên dịch lại bằng cache cục bộ (--offline)..."
+        if ! cargo build --offline --release --bin ai-assistant "${CARGO_FEATURES_ARGS[@]}"; then
+            echo "❌ Biên dịch offline thất bại vì thiếu cache crates. Hãy kết nối mạng rồi chạy lại ./setup.sh." >&2
+            exit 1
+        fi
+    else
+        echo "❌ Biên dịch bản phát hành thất bại." >&2
+        exit 1
+    fi
 fi
 
 echo "3/5 Cài đặt lệnh ngắn (~/.local/bin/ai-assistant-rs và ~/.local/bin/ai-voice)..."
@@ -275,11 +395,15 @@ fi
 echo "5/5 Xác minh giọng nói chủ nhân..."
 if [[ "$SKIP_ENROLL" -eq 1 ]]; then
     echo "ℹ️ Đã bỏ qua thu âm ngay (--no-enroll). Khi dùng hãy chạy: ai-voice"
-elif [[ "$FORCE_ENROLL" -eq 1 || ! -s "$PROFILE_PATH" ]]; then
+elif [[ "$FORCE_ENROLL" -eq 1 ]]; then
     sleep 1
     echo "🎙️ Trợ lý đã mở chế độ xác minh giọng (5 lần gọi 'Alexa')."
     echo "   Nếu service nền chưa tự hiện Overlay, đang gửi lệnh kích hoạt..."
     "$BIN_LINK" enroll || true
+elif [[ ! -s "$PROFILE_PATH" ]]; then
+    sleep 1
+    echo "✨ Mở trình hướng dẫn Thiết lập lần đầu trên Overlay (Kiểm tra -> Tinh chỉnh -> 5 lần Alexa)..."
+    "$BIN_LINK" --onboarding || "$BIN_LINK" enroll || true
 else
     echo "✅ Đã có hồ sơ giọng chủ nhân tại: ${PROFILE_PATH}"
     "$BIN_LINK" voice-status || true

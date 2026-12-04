@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, RwLock};
 use std::time::{Duration, Instant};
 use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters, WhisperState};
@@ -22,6 +23,7 @@ pub struct WhisperEngine {
     loaded: Mutex<Option<LoadedWhisper>>,
     last_used: Mutex<Instant>,
     dynamic_prompt: RwLock<String>,
+    using_gpu: AtomicBool,
 }
 
 impl WhisperEngine {
@@ -33,6 +35,7 @@ impl WhisperEngine {
             loaded: Mutex::new(None),
             last_used: Mutex::new(Instant::now()),
             dynamic_prompt: RwLock::new(BASE_WHISPER_PROMPT.to_string()),
+            using_gpu: AtomicBool::new(false),
         }
     }
 
@@ -53,6 +56,14 @@ impl WhisperEngine {
             home.join("Projects/rust/voice-ai/models/whisper/ggml-large-v3-turbo.bin"),
             home.join("Projects/rust/voice-ai/models/whisper/ggml-small.bin"),
             home.join("Projects/rust/voice-ai/models/whisper/ggml-base.bin"),
+            home.join(".local/share/voice-ai/models/whisper/ggml-large-v3-turbo-q5_0.bin"),
+            home.join(".local/share/voice-ai/models/whisper/ggml-large-v3-turbo.bin"),
+            home.join(".local/share/voice-ai/models/whisper/ggml-small.bin"),
+            home.join(".local/share/voice-ai/models/whisper/ggml-base.bin"),
+            PathBuf::from("/usr/share/voice-ai/models/whisper/ggml-large-v3-turbo-q5_0.bin"),
+            PathBuf::from("/usr/share/voice-ai/models/whisper/ggml-large-v3-turbo.bin"),
+            PathBuf::from("/usr/share/voice-ai/models/whisper/ggml-small.bin"),
+            PathBuf::from("/usr/share/voice-ai/models/whisper/ggml-base.bin"),
             home.join("Projects/python/voice-ai/models/whisper/ggml-small.bin"),
             home.join("Projects/python/voice-ai/models/whisper/ggml-base.bin"),
         ];
@@ -81,8 +92,12 @@ impl WhisperEngine {
                 .unwrap_or_default(),
             base_dir.join("models/whisper/ggml-base.bin"),
             home.join("Projects/rust/voice-ai/models/whisper/ggml-base.bin"),
+            home.join(".local/share/voice-ai/models/whisper/ggml-base.bin"),
+            PathBuf::from("/usr/share/voice-ai/models/whisper/ggml-base.bin"),
             base_dir.join("models/whisper/ggml-small.bin"),
             home.join("Projects/rust/voice-ai/models/whisper/ggml-small.bin"),
+            home.join(".local/share/voice-ai/models/whisper/ggml-small.bin"),
+            PathBuf::from("/usr/share/voice-ai/models/whisper/ggml-small.bin"),
         ];
 
         let model_path = candidates
@@ -162,7 +177,31 @@ impl WhisperEngine {
         self.model_path.exists()
     }
 
-    /// Nạp sẵn mô hình Whisper vào RAM một lần duy nhất khi khởi động daemon
+    pub fn is_using_gpu(&self) -> bool {
+        self.using_gpu.load(Ordering::Relaxed)
+    }
+
+    fn init_whisper_backend(
+        model_str: &str,
+        use_gpu: bool,
+        gpu_device: Option<i32>,
+    ) -> Result<LoadedWhisper, Box<dyn std::error::Error>> {
+        let mut cparams = WhisperContextParameters::default();
+        cparams.use_gpu(use_gpu);
+        if use_gpu {
+            if let Some(dev) = gpu_device {
+                cparams.gpu_device(dev);
+            }
+        }
+        let ctx = WhisperContext::new_with_params(model_str, cparams)
+            .map_err(|e| format!("Lỗi nạp WhisperContext ({}): {:?}", model_str, e))?;
+        let state = ctx
+            .create_state()
+            .map_err(|e| format!("Không tạo được WhisperState: {:?}", e))?;
+        Ok(LoadedWhisper { _ctx: ctx, state })
+    }
+
+    /// Nạp sẵn mô hình Whisper vào RAM/VRAM một lần duy nhất khi khởi động daemon
     pub fn preload(&self) -> Result<(), Box<dyn std::error::Error>> {
         if !self.model_path.exists() {
             return Err(format!("Không tìm thấy model Whisper tại {:?}", self.model_path).into());
@@ -173,25 +212,34 @@ impl WhisperEngine {
                 .model_path
                 .to_str()
                 .ok_or("Đường dẫn model Whisper không phải UTF-8 hợp lệ")?;
-            let mut cparams = WhisperContextParameters::default();
-            let use_gpu = std::env::var("AI_ASSISTANT_WHISPER_CPU_ONLY").is_err();
-            cparams.use_gpu(use_gpu);
-            if let Ok(dev) = std::env::var("AI_ASSISTANT_WHISPER_GPU")
-                .and_then(|v| v.parse::<i32>().map_err(|_| std::env::VarError::NotPresent))
-            {
-                cparams.gpu_device(dev);
-            }
-            let ctx = WhisperContext::new_with_params(model_str, cparams)
-                .map_err(|e| format!("Lỗi nạp WhisperContext ({:?}): {:?}", self.model_path, e))?;
-            let state = ctx
-                .create_state()
-                .map_err(|e| format!("Không tạo được WhisperState: {:?}", e))?;
+            let want_gpu = cfg!(feature = "whisper-vulkan")
+                && std::env::var("AI_ASSISTANT_WHISPER_CPU_ONLY").is_err();
+            let gpu_device = std::env::var("AI_ASSISTANT_WHISPER_GPU")
+                .ok()
+                .and_then(|v| v.parse::<i32>().ok());
+
+            let (loaded, active_gpu) = if want_gpu {
+                match Self::init_whisper_backend(model_str, true, gpu_device) {
+                    Ok(loaded) => (loaded, true),
+                    Err(gpu_err) => {
+                        eprintln!(
+                            "⚠️ Không khởi tạo được Whisper Vulkan GPU ({}) -> tự động chuyển sang CPU RAM...",
+                            gpu_err
+                        );
+                        (Self::init_whisper_backend(model_str, false, None)?, false)
+                    }
+                }
+            } else {
+                (Self::init_whisper_backend(model_str, false, None)?, false)
+            };
+
+            self.using_gpu.store(active_gpu, Ordering::Relaxed);
             println!(
                 "⚡ [Whisper Native {}]: Đã nạp sẵn model {:?} và khởi tạo bộ đệm suy luận.",
-                if use_gpu { "Vulkan GPU" } else { "CPU RAM" },
+                if active_gpu { "Vulkan GPU" } else { "CPU RAM" },
                 self.model_path
             );
-            *guard = Some(LoadedWhisper { _ctx: ctx, state });
+            *guard = Some(loaded);
         }
         if let Ok(mut last) = self.last_used.lock() {
             *last = Instant::now();

@@ -1,0 +1,98 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+resolve_bin() {
+    local c
+    for c in \
+        "${HOME}/.local/bin/ai-assistant-rs" \
+        "/usr/bin/ai-assistant-rs" \
+        "/usr/local/bin/ai-assistant-rs"; do
+        if [[ -x "$c" ]]; then
+            echo "$c"
+            return 0
+        fi
+    done
+    command -v ai-assistant-rs 2>/dev/null || return 1
+}
+
+BIN="$(resolve_bin || true)"
+if [[ -z "$BIN" ]]; then
+    echo "❌ Không tìm thấy binary ai-assistant-rs." >&2
+    exit 1
+fi
+
+launch_setup_terminal() {
+    for term in ptyxis gnome-terminal kgx xfce4-terminal konsole kitty alacritty xterm; do
+        if command -v "$term" >/dev/null 2>&1; then
+            case "$term" in
+                gnome-terminal|ptyxis)
+                    exec "$term" -- bash -c "voice-ai-setup; echo ''; read -p 'Nhấn Enter để đóng...' _"
+                    ;;
+                *)
+                    exec "$term" -e bash -c "voice-ai-setup; echo ''; read -p 'Nhấn Enter để đóng...' _"
+                    ;;
+            esac
+        fi
+    done
+    echo "ℹ️ Hãy mở Terminal và chạy: voice-ai-setup"
+}
+
+cmd="${1:-}"
+case "$cmd" in
+    setup)
+        shift
+        exec /usr/bin/voice-ai-setup "$@"
+        ;;
+    enable|start)
+        systemctl --user daemon-reload >/dev/null 2>&1 || true
+        exec systemctl --user enable --now voice-ai
+        ;;
+    disable|stop-service)
+        exec systemctl --user disable --now voice-ai
+        ;;
+    restart)
+        systemctl --user daemon-reload >/dev/null 2>&1 || true
+        exec systemctl --user restart voice-ai
+        ;;
+    logs)
+        exec journalctl --user -u voice-ai -n 80 -f
+        ;;
+    gui)
+        if systemctl --user is-active --quiet voice-ai 2>/dev/null; then
+            exec "$BIN" --settings
+        fi
+        if ! find "${HOME}/.local/share/voice-ai/models/whisper" /usr/share/voice-ai/models/whisper -maxdepth 1 -name 'ggml-*.bin' -size +50M 2>/dev/null | grep -q .; then
+            launch_setup_terminal
+            exit 0
+        fi
+        systemctl --user enable --now voice-ai >/dev/null 2>&1 || true
+        sleep 1.2
+        exec "$BIN" --settings
+        ;;
+    "")
+        exec "$BIN" enroll
+        ;;
+    -h|--help|help)
+        cat <<'EOF'
+Voice AI Assistant v3.5.0 — Trình điều khiển nhanh
+
+Cách dùng:
+  ai-voice                  Đăng ký / cập nhật giọng chủ nhân (5 lần gọi 'Alexa')
+  ai-voice setup            Tải model thiếu (Whisper/Piper/Ollama), bật service & GNOME toggle
+  ai-voice status           Kiểm tra trạng thái daemon đang chạy
+  ai-voice voice-status     Xem trạng thái hồ sơ giọng nói chủ nhân
+  ai-voice --chat           Mở khung nhập lệnh Chat trên Overlay
+  ai-voice --settings       Mở bảng Cài đặt & Tinh chỉnh
+  ai-voice --trigger        Đánh thức nghe lệnh ngay
+  ai-voice --stop           Dừng phát âm / ngắt lượt hiện tại
+  ai-voice enable|disable   Bật / tắt systemd service voice-ai
+  ai-voice restart          Khởi động lại dịch vụ nền
+  ai-voice logs             Xem log hoạt động realtime (journalctl)
+EOF
+        echo ""
+        exec "$BIN" --help
+        ;;
+    *)
+        exec "$BIN" "$@"
+        ;;
+esac

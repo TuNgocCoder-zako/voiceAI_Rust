@@ -15,6 +15,7 @@ pub enum ActionRequest {
     Speak(String),
     Chat,
     Enroll,
+    Settings { onboarding: bool },
     ResetVoiceProfile,
 }
 
@@ -104,6 +105,102 @@ impl IpcServer {
                                                 state: Some("chat".to_string()),
                                             }
                                         }
+                                        "settings" => {
+                                            let _ = tx.send(ActionRequest::Settings { onboarding: false }).await;
+                                            IpcResponse {
+                                                status: "ok".to_string(),
+                                                message: Some("Settings panel opened".to_string()),
+                                                state: Some("settings".to_string()),
+                                            }
+                                        }
+                                        "onboarding" => {
+                                            let _ = tx.send(ActionRequest::Settings { onboarding: true }).await;
+                                            IpcResponse {
+                                                status: "ok".to_string(),
+                                                message: Some("Onboarding wizard opened".to_string()),
+                                                state: Some("onboarding".to_string()),
+                                            }
+                                        }
+                                        "complete_onboarding" => {
+                                            crate::core::state::set_onboarding_completed(true);
+                                            state_mgr.reset_chat_to_idle();
+                                            IpcResponse {
+                                                status: "ok".to_string(),
+                                                message: Some("Onboarding completed".to_string()),
+                                                state: Some("idle".to_string()),
+                                            }
+                                        }
+                                        "set_voice" => {
+                                            let q = cmd.text.as_deref().unwrap_or("").trim();
+                                            let msg = match crate::speech::set_voice_by_query(q) {
+                                                Ok(m) => m,
+                                                Err(e) => e,
+                                            };
+                                            IpcResponse {
+                                                status: "ok".to_string(),
+                                                message: Some(msg),
+                                                state: Some(state_mgr.get_state().await.to_string()),
+                                            }
+                                        }
+                                        "set_speed" => {
+                                            let raw = cmd.text.as_deref().unwrap_or("1.15").trim();
+                                            let msg = match raw.parse::<f32>() {
+                                                Ok(spd) => crate::speech::set_voice_speed(spd),
+                                                Err(_) => format!("Tốc độ '{}' không hợp lệ.", raw),
+                                            };
+                                            IpcResponse {
+                                                status: "ok".to_string(),
+                                                message: Some(msg),
+                                                state: Some(state_mgr.get_state().await.to_string()),
+                                            }
+                                        }
+                                        "set_system_prompt" => {
+                                            let raw = cmd.text.as_deref().unwrap_or("");
+                                            let msg = match crate::ai::ollama::save_custom_system_prompt(raw) {
+                                                Ok(m) => m,
+                                                Err(e) => e,
+                                            };
+                                            IpcResponse {
+                                                status: "ok".to_string(),
+                                                message: Some(msg),
+                                                state: Some(state_mgr.get_state().await.to_string()),
+                                            }
+                                        }
+                                        "reset_system_prompt" => {
+                                            let msg = match crate::ai::ollama::reset_custom_system_prompt() {
+                                                Ok(m) => m,
+                                                Err(e) => e,
+                                            };
+                                            IpcResponse {
+                                                status: "ok".to_string(),
+                                                message: Some(msg),
+                                                state: Some(state_mgr.get_state().await.to_string()),
+                                            }
+                                        }
+                                        "always_listen" => {
+                                            let req = cmd.text.as_deref().unwrap_or("status").trim();
+                                            let next = if req.eq_ignore_ascii_case("on") || req == "1" || req.eq_ignore_ascii_case("true") {
+                                                true
+                                            } else if req.eq_ignore_ascii_case("off") || req == "0" || req.eq_ignore_ascii_case("false") {
+                                                false
+                                            } else {
+                                                !crate::core::state::is_always_listen_followup()
+                                            };
+                                            if !req.eq_ignore_ascii_case("status") {
+                                                crate::core::state::set_always_listen_followup(next);
+                                            }
+                                            let cur = crate::core::state::is_always_listen_followup();
+                                            let msg = if cur {
+                                                "Chế độ giữ mic nghe liên tục: ĐANG BẬT (không tự tắt khi im lặng).".to_string()
+                                            } else {
+                                                "Chế độ giữ mic nghe liên tục: ĐÃ TẮT (tự nghỉ sau 5.5s im lặng).".to_string()
+                                            };
+                                            IpcResponse {
+                                                status: "ok".to_string(),
+                                                message: Some(msg),
+                                                state: Some(state_mgr.get_state().await.to_string()),
+                                            }
+                                        }
                                         "query" => {
                                             if let Some(text) = cmd.text {
                                                 let _ = tx
@@ -162,6 +259,27 @@ impl IpcServer {
                                             message: Some(crate::audio::owner_profile_status_summary()),
                                             state: Some(state_mgr.get_state().await.to_string()),
                                         },
+                                        "theme" => {
+                                            let req = cmd.text.as_deref().unwrap_or("status").trim();
+                                            let msg = if req.eq_ignore_ascii_case("status") || req.is_empty() {
+                                                let mode = state_mgr.theme_mode();
+                                                let eff = state_mgr.effective_theme();
+                                                format!("Giao diện hiện tại: {} (đang hiển thị: {})", mode.label_vi(), eff)
+                                            } else if req.eq_ignore_ascii_case("toggle") || req.eq_ignore_ascii_case("next") {
+                                                let (mode, eff) = state_mgr.cycle_theme_mode().await;
+                                                format!("Đã chuyển giao diện sang chế độ {} ({}).", mode.label_vi(), eff)
+                                            } else if let Some(mode) = crate::core::state::ThemeMode::from_str_lossy(req) {
+                                                let eff = state_mgr.set_theme_mode(mode).await;
+                                                format!("Đã chuyển giao diện sang chế độ {} ({}).", mode.label_vi(), eff)
+                                            } else {
+                                                format!("Chế độ giao diện '{}' không hợp lệ (dùng: auto, light, dark, toggle).", req)
+                                            };
+                                            IpcResponse {
+                                                status: "ok".to_string(),
+                                                message: Some(msg),
+                                                state: Some(state_mgr.get_state().await.to_string()),
+                                            }
+                                        }
                                         _ => IpcResponse {
                                             status: "error".to_string(),
                                             message: Some("Unknown command".to_string()),

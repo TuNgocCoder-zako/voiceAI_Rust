@@ -10,10 +10,92 @@ use voice_ai::audio::{
 };
 use voice_ai::core::nlu::fast_path_nlu;
 use voice_ai::core::nlu::router::TIMER_MANAGER;
-use voice_ai::core::state::AssistantState;
+use voice_ai::core::state::{
+    is_onboarding_completed, take_open_settings_request, AssistantState, SystemCheckSummary,
+    UiVoiceOption,
+};
 use voice_ai::ipc::server::{ActionRequest, IpcServer};
+use voice_ai::speech::tts::available_voice_profiles;
 use voice_ai::speech::{play_chime, ChimeType};
 use voice_ai::tools::system::is_media_playing;
+
+fn check_tcp_reachable(endpoint: &str) -> bool {
+    let clean = endpoint
+        .trim()
+        .trim_start_matches("http://")
+        .trim_start_matches("https://");
+    let host_port = clean.split('/').next().unwrap_or("127.0.0.1:11434");
+    let target = if host_port.contains(':') {
+        host_port.to_string()
+    } else {
+        format!("{}:11434", host_port)
+    };
+    use std::net::ToSocketAddrs;
+    if let Ok(mut addrs) = target.to_socket_addrs() {
+        if let Some(addr) = addrs.next() {
+            return std::net::TcpStream::connect_timeout(
+                &addr,
+                std::time::Duration::from_millis(250),
+            )
+            .is_ok();
+        }
+    }
+    false
+}
+
+fn collect_system_checks(ctx: &AppContext) -> SystemCheckSummary {
+    let mic_ok = std::process::Command::new("wpctl")
+        .args(["get-volume", "@DEFAULT_AUDIO_SOURCE@"])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(true);
+    let tts_ok = ctx.tts.is_available();
+    let ollama_ok = check_tcp_reachable(&ctx.config.ollama_url);
+    SystemCheckSummary {
+        mic_ok,
+        tts_ok,
+        ollama_ok,
+        ollama_model: ctx.config.model.clone(),
+        whisper_gpu: ctx.whisper.is_using_gpu(),
+    }
+}
+
+async fn open_settings_panel(ctx: &AppContext, onboarding: bool) {
+    let enrolled_now = ctx.owner_voice.lock().unwrap().is_enrolled_active();
+    ctx.state_manager.set_owner_enrolled(enrolled_now);
+    let ollama_url = ctx.config.ollama_url.clone();
+    let cfg_model = ctx.config.model.clone();
+    let tts_ok = ctx.tts.is_available();
+    let whisper_gpu = ctx.whisper.is_using_gpu();
+    let checks = tokio::task::spawn_blocking(move || SystemCheckSummary {
+        mic_ok: std::process::Command::new("wpctl")
+            .args(["get-volume", "@DEFAULT_AUDIO_SOURCE@"])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(true),
+        tts_ok,
+        ollama_ok: check_tcp_reachable(&ollama_url),
+        ollama_model: cfg_model,
+        whisper_gpu,
+    })
+    .await
+    .unwrap_or_else(|_| collect_system_checks(ctx));
+
+    let voices: Vec<UiVoiceOption> = available_voice_profiles()
+        .into_iter()
+        .map(|p| UiVoiceOption {
+            id: p.id.to_string(),
+            name: format!("{} ({})", p.display_name, p.gender),
+            note: p.region_note.to_string(),
+        })
+        .collect();
+
+    ctx.state_manager.trigger_settings(onboarding, checks, voices);
+    tokio::spawn(async {
+        tokio::time::sleep(tokio::time::Duration::from_millis(120)).await;
+        crate::platform::focus_overlay_window();
+    });
+}
 
 pub async fn run_daemon(ctx: AppContext) -> Result<(), Box<dyn std::error::Error>> {
     println!("🌟 Khởi chạy Voice AI Assistant Daemon (Rust Core v3.5.0)...");
@@ -66,6 +148,14 @@ pub async fn run_daemon(ctx: AppContext) -> Result<(), Box<dyn std::error::Error
 
     println!("⚡ Trợ lý đã sẵn sàng nhận lệnh qua Giọng nói (Wake Word) hoặc IPC Socket.");
     ctx.state_manager.set_state(AssistantState::Idle, None).await;
+
+    if !is_onboarding_completed() && !ctx.owner_voice.lock().unwrap().is_enrolled_active() {
+        let onb_ctx = ctx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(tokio::time::Duration::from_millis(700)).await;
+            open_settings_panel(&onb_ctx, true).await;
+        });
+    }
 
     while let Some(action) = action_rx.recv().await {
         match action {
@@ -228,6 +318,13 @@ pub async fn run_daemon(ctx: AppContext) -> Result<(), Box<dyn std::error::Error
             ActionRequest::Enroll => {
                 println!("🎙️ Nhận sự kiện Enroll: Chuẩn bị quy trình đăng ký giọng chủ nhân (5 lần gọi Alexa)...");
             }
+            ActionRequest::Settings { onboarding } => {
+                println!("⚙️ Mở bảng {} trên Overlay...", if onboarding { "Thiết lập lần đầu" } else { "Tinh chỉnh" });
+                let s_ctx = ctx.clone();
+                tokio::spawn(async move {
+                    open_settings_panel(&s_ctx, onboarding).await;
+                });
+            }
             ActionRequest::ResetVoiceProfile => {
                 ctx.owner_voice.lock().unwrap().reload_if_dirty();
                 ctx.state_manager.set_owner_enrolled(false);
@@ -348,7 +445,14 @@ pub async fn run_wake_word_loop(
             }
         }
 
-        // 0. Ưu tiên xử lý quy trình đăng ký giọng chủ nhân (5 lần gọi Alexa)
+        // 0. Ưu tiên mở bảng Tinh chỉnh / Thiết lập nếu được yêu cầu qua giọng nói
+        if take_open_settings_request() {
+            open_settings_panel(&ctx, false).await;
+            tokio::time::sleep(tokio::time::Duration::from_millis(200)).await;
+            continue;
+        }
+
+        // 0.1. Ưu tiên xử lý quy trình đăng ký giọng chủ nhân (5 lần gọi Alexa)
         if ctx.state_manager.has_enroll_trigger() || take_voice_enrollment_request() {
             for _ in 0..20 {
                 if !ctx.tts.is_speaking() {

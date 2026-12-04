@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::PathBuf;
 use std::process::Command;
 
 fn load_live_user_env() -> HashMap<String, String> {
@@ -26,6 +26,32 @@ fn find_xwayland_auth(runtime_dir: &str) -> Option<String> {
             let s = name.to_string_lossy();
             if s.starts_with(".mutter-Xwaylandauth.") {
                 return Some(entry.path().to_string_lossy().to_string());
+            }
+        }
+    }
+    None
+}
+
+fn resolve_quickshell_bin() -> Option<PathBuf> {
+    let static_candidates = [
+        "/usr/bin/qs",
+        "/usr/bin/quickshell",
+        "/usr/local/bin/qs",
+        "/usr/local/bin/quickshell",
+    ];
+    for c in static_candidates {
+        let p = PathBuf::from(c);
+        if p.exists() {
+            return Some(p);
+        }
+    }
+    if let Ok(path_var) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            for bin in ["qs", "quickshell"] {
+                let candidate = dir.join(bin);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
             }
         }
     }
@@ -94,20 +120,20 @@ pub fn ensure_overlay_running() {
             .unwrap_or_default()
             .join("overlay/VoiceOverlay.qml"),
         home.join(".config/voice-ai/overlay/VoiceOverlay.qml"),
+        home.join(".local/share/voice-ai/overlay/VoiceOverlay.qml"),
+        PathBuf::from("/usr/share/voice-ai/overlay/VoiceOverlay.qml"),
+        PathBuf::from("/usr/local/share/voice-ai/overlay/VoiceOverlay.qml"),
     ];
 
-    let qs_bin = if Path::new("/usr/bin/qs").exists() {
-        Some("/usr/bin/qs")
-    } else if Path::new("/usr/bin/quickshell").exists() {
-        Some("/usr/bin/quickshell")
-    } else {
-        None
-    };
+    let qs_bin = resolve_quickshell_bin();
 
     if let (Some(qs), Some(qml_path)) = (qs_bin, qml_candidates.iter().find(|p| p.exists())) {
-        let mut cmd = Command::new(qs);
+        let mut cmd = Command::new(&qs);
         cmd.args(["-p", qml_path.to_str().unwrap_or_default()]);
         cmd.env("XDG_RUNTIME_DIR", &runtime_dir);
+        if let Ok(exe_path) = std::env::current_exe() {
+            cmd.env("AI_ASSISTANT_BIN", exe_path);
+        }
 
         if let Some(ref d) = display {
             cmd.env("DISPLAY", d);
@@ -152,6 +178,8 @@ pub fn ensure_overlay_running() {
         if !out.status.success() {
             let candidates = [
                 home.join(".local/bin/voice-overlay"),
+                PathBuf::from("/usr/bin/voice-overlay"),
+                PathBuf::from("/usr/local/bin/voice-overlay"),
                 std::env::current_dir()
                     .unwrap_or_default()
                     .join("target/release/voice-overlay"),

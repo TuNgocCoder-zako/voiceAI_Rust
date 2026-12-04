@@ -3,6 +3,7 @@ use crate::audio::{
 };
 use crate::config::Config;
 use crate::core::memory::MemoryManager;
+use crate::core::state::{request_open_settings, set_global_theme_mode, ThemeMode};
 use crate::core::nlu::fuzzy::fuzzy_match_canonical_action;
 use crate::core::nlu::normalize::{clean_user_input, MULTI_SPACE_RE};
 use crate::core::nlu::patterns::*;
@@ -490,6 +491,43 @@ fn fast_path_nlu_internal(
             return (true, "Đã kích hoạt chụp ảnh màn hình cho bạn.".to_string());
         }
         return (true, take_screenshot(mode));
+    }
+
+    // 6.0.1. UI Theme (Light / Dark / Auto)
+    if THEME_LIGHT_RE.is_match(&t) {
+        if dry_run {
+            return (true, "Đã chuyển giao diện sang chế độ sáng.".to_string());
+        }
+        set_global_theme_mode(ThemeMode::Light);
+        return (true, "Đã chuyển giao diện trợ lý sang chế độ sáng.".to_string());
+    }
+    if THEME_DARK_RE.is_match(&t) {
+        if dry_run {
+            return (true, "Đã chuyển giao diện sang chế độ tối.".to_string());
+        }
+        set_global_theme_mode(ThemeMode::Dark);
+        return (true, "Đã chuyển giao diện trợ lý sang chế độ tối.".to_string());
+    }
+    if THEME_AUTO_RE.is_match(&t) {
+        if dry_run {
+            return (true, "Đã chuyển giao diện sang tự động theo hệ thống.".to_string());
+        }
+        let eff = set_global_theme_mode(ThemeMode::Auto);
+        let eff_vi = if eff == "light" { "sáng" } else { "tối" };
+        return (
+            true,
+            format!("Đã chuyển giao diện sang tự động theo hệ thống (hiện tại: {}).", eff_vi),
+        );
+    }
+    if OPEN_SETTINGS_RE.is_match(&t) {
+        if dry_run {
+            return (true, "Đang mở bảng tinh chỉnh trợ lý trên Overlay.".to_string());
+        }
+        request_open_settings();
+        return (
+            true,
+            "Đang mở bảng tinh chỉnh giao diện và giọng nói trên Overlay cho bạn.".to_string(),
+        );
     }
 
     // 6.1. Close all apps
@@ -1672,6 +1710,11 @@ mod tests {
             ("kiểm tra cpu", "CPU"),
             ("kiểm tra ổ cứng", "Ổ cứng gốc"),
             ("máy tính chạy bao lâu", "Máy đã bật được"),
+            ("giao diện sáng", "chế độ sáng"),
+            ("chế độ tối", "chế độ tối"),
+            ("giao diện tự động", "tự động theo hệ thống"),
+            ("mở cài đặt trợ lý", "tinh chỉnh"),
+            ("tinh chỉnh giao diện", "tinh chỉnh"),
         ] {
             let (hw_ok, hw_rep) = fast_path_nlu(hw_cmd, &app_index, true);
             assert!(

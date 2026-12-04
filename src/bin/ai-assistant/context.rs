@@ -92,6 +92,33 @@ pub struct Args {
 
     #[arg(long, help = "Kiểm tra độ khớp một file WAV 16kHz với hồ sơ giọng chủ nhân")]
     pub verify_wav: Option<std::path::PathBuf>,
+
+    #[arg(long, value_name = "MODE", help = "Đặt giao diện sáng/tối cho Overlay (auto | light | dark | toggle | status)")]
+    pub theme: Option<String>,
+
+    #[arg(long, help = "Mở bảng Tinh chỉnh / Cài đặt giao diện & giọng nói trên Overlay")]
+    pub settings: bool,
+
+    #[arg(long, help = "Mở luồng Thiết lập lần đầu (Onboarding Wizard) trên Overlay")]
+    pub onboarding: bool,
+
+    #[arg(long, hide = true, help = "Đánh dấu đã hoàn tất thiết lập lần đầu")]
+    pub complete_onboarding: bool,
+
+    #[arg(long, value_name = "VOICE", help = "Chọn giọng đọc Piper TTS (vd: ngoc_lan, minh_anh, quang_huy, yen_nhi, thanh_nien)")]
+    pub set_voice: Option<String>,
+
+    #[arg(long, value_name = "SPEED", help = "Đặt tốc độ đọc Piper TTS (0.75 đến 1.50)")]
+    pub set_speed: Option<f32>,
+
+    #[arg(long, value_name = "PROMPT", help = "Lưu System Prompt tùy chỉnh cho trợ lý vào system_prompt.txt")]
+    pub set_system_prompt: Option<String>,
+
+    #[arg(long, help = "Khôi phục System Prompt về mặc định")]
+    pub reset_system_prompt: bool,
+
+    #[arg(long, value_name = "MODE", help = "Bật/tắt chế độ giữ mic nghe liên tục khi im lặng (on | off | toggle | status)")]
+    pub always_listen: Option<String>,
 }
 
 #[derive(Clone)]

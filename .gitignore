@@ -37,3 +37,9 @@ logs/
 !logs/.gitkeep
 !logs/agent/.gitkeep
 voice_ai_full_project.txt
+PROJECT_SOURCE_CODE.txt
+PROJECT_SUMMARY.txt
+
+# Packaging outputs
+dist/
+*.deb

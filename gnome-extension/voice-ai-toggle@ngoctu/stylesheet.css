@@ -1,5 +1,5 @@
-.quick-toggle-has-menu.voice-ai-toggle,
-.quick-toggle.voice-ai-toggle {
-    max-width: none;
-    min-height: 3.1em;
+/* Giữ kích thước chuẩn 1 cột đồng bộ với các nút Quick Settings mặc định */
+.quick-toggle.voice-ai-toggle,
+.quick-toggle-has-menu.voice-ai-toggle {
+    min-height: 0;
 }

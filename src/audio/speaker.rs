@@ -466,6 +466,8 @@ impl SpeakerEmbedder {
                 .join(SPEAKER_MODEL_FILE),
             home.join(".local/share/voice-ai/models/speaker")
                 .join(SPEAKER_MODEL_FILE),
+            PathBuf::from("/usr/share/voice-ai/models/speaker")
+                .join(SPEAKER_MODEL_FILE),
         ];
 
         candidates.into_iter().find(|p| p.exists())

@@ -26,12 +26,15 @@ struct AlexaUiState {
     pub long_answer: String,
     #[serde(default)]
     pub updated_at: f64,
+    #[serde(default)]
+    pub theme: String,
 }
 
 struct AppState {
     last_status: String,
     last_text: String,
     last_query: String,
+    last_theme: String,
     idle_since: Option<Instant>,
     is_visible: bool,
 }
@@ -117,6 +120,29 @@ window {
     padding: 2px 6px;
     font-size: 14px;
     font-weight: bold;
+}
+
+.overlay-container.light {
+    background-color: rgba(248, 250, 252, 0.96);
+    border: 1.5px solid rgba(15, 23, 42, 0.14);
+    box-shadow: 0 10px 30px rgba(15, 23, 42, 0.18);
+}
+
+.overlay-container.light .query-label {
+    color: #475569;
+}
+
+.overlay-container.light .answer-label {
+    color: #0f172a;
+}
+
+.overlay-container.light .status-badge.idle {
+    background-color: rgba(15, 23, 42, 0.08);
+    color: #475569;
+}
+
+.overlay-container.light .dismiss-button {
+    color: #64748b;
 }
 
 .dismiss-button:hover {
@@ -246,6 +272,7 @@ fn build_ui(app: &Application) {
         last_status: "idle".to_string(),
         last_text: String::new(),
         last_query: String::new(),
+        last_theme: "dark".to_string(),
         idle_since: None,
         is_visible: false,
     }));
@@ -269,6 +296,20 @@ fn build_ui(app: &Application) {
                 data.text.clone()
             };
             let query = data.query.clone();
+            let theme = if data.theme.eq_ignore_ascii_case("light") {
+                "light".to_string()
+            } else {
+                "dark".to_string()
+            };
+
+            if theme != st.last_theme {
+                st.last_theme = theme.clone();
+                if theme == "light" {
+                    root_ref.add_css_class("light");
+                } else {
+                    root_ref.remove_css_class("light");
+                }
+            }
 
             let status_changed = status != st.last_status;
             let text_changed = text != st.last_text;

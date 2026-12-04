@@ -120,6 +120,12 @@ pub static SLEEP_PC_RE: LazyLock<Regex> = LazyLock::new(|| {
 pub static LOCK_SCREEN_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(khóa màn hình|khóa máy|lock máy|lock màn hình|tôi đi ra ngoài)\b").unwrap());
 pub static SCREENSHOT_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(chụp màn hình|chụp ảnh màn hình|chụp vùng|chụp lại màn hình|chụp một góc)\b").unwrap());
 
+// UI Theme (Light / Dark / Auto)
+pub static THEME_LIGHT_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(?:chuyển|đổi|bật|dùng|cài|đặt)?\s*(?:giao diện|theme|nền|chế độ(?:\s+hiển\s+thị)?)\s+(?:màu\s+)?(?:sáng|light)\b|\blight\s*mode\b").unwrap());
+pub static THEME_DARK_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(?:chuyển|đổi|bật|dùng|cài|đặt)?\s*(?:giao diện|theme|nền|chế độ(?:\s+hiển\s+thị)?)\s+(?:màu\s+)?(?:tối|ban\s+đêm|dark)\b|\bdark\s*mode\b").unwrap());
+pub static THEME_AUTO_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(?:chuyển|đổi|bật|dùng|cài|đặt)?\s*(?:giao diện|theme|chế độ(?:\s+hiển\s+thị)?)\s+(?:tự động|mặc định|theo\s+hệ\s+thống|auto)\b").unwrap());
+pub static OPEN_SETTINGS_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(?:mở|vào|hiện)?\s*(?:cài đặt|tinh chỉnh|thiết lập)\s+(?:của\s+)?(?:trợ lý|giao diện|voice\s*ai|alexa)\b|\b(?:mở\s+)?thiết\s+lập\s+ban\s+đầu\b").unwrap());
+
 // Window Management
 pub static CLOSE_ALL_APPS_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(?:đóng|tắt)\s+(?:hết|tất cả|các|mọi|toàn bộ)\s+(?:ứng dụng|cửa sổ|phần mềm|app|tab)\b").unwrap());
 pub static CLOSE_ACTIVE_TAB_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(tắt tab này|đóng tab này|đóng tab hiện tại|tắt tab hiện tại|đóng tab|tắt tab)\b").unwrap());

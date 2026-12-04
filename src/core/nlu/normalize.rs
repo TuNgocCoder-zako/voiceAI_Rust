@@ -111,6 +111,13 @@ static UNACCENTED_INTENT_MAP: LazyLock<Vec<ReplacementRule>> = LazyLock::new(|| 
         (r"(?i)\bcau\s+hinh\s+may(?:\s+tinh)?\b", "cấu hình máy tính"),
         (r"(?i)\bkiem\s+tra\s+ram\b", "kiểm tra ram"),
         (r"(?i)\bkiem\s+tra\s+o\s+cung\b", "kiểm tra ổ cứng"),
+        (r"(?i)\bgiao\s+dien\s+sang\b", "giao diện sáng"),
+        (r"(?i)\bgiao\s+dien\s+toi\b", "giao diện tối"),
+        (r"(?i)\bgiao\s+dien\s+tu\s+dong\b", "giao diện tự động"),
+        (r"(?i)\bche\s+do\s+toi\b", "chế độ tối"),
+        (r"(?i)\bche\s+do\s+sang\b", "chế độ sáng"),
+        (r"(?i)\bcai\s+dat\s+tro\s+ly\b", "cài đặt trợ lý"),
+        (r"(?i)\btinh\s+chinh\s+giao\s+dien\b", "tinh chỉnh giao diện"),
         // Âm lượng & Độ sáng
         (r"(?i)\btang\s+am\s+luong\b", "tăng âm lượng"),
         (r"(?i)\bgiam\s+am\s+luong\b", "giảm âm lượng"),

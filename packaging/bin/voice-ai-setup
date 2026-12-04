@@ -1,0 +1,243 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+OFFLINE_MODE=0
+SKIP_OLLAMA=0
+SKIP_ENROLL=0
+SKIP_QUICKSHELL=0
+
+for arg in "$@"; do
+    case "$arg" in
+        --offline) OFFLINE_MODE=1 ;;
+        --no-ollama) SKIP_OLLAMA=1 ;;
+        --no-enroll) SKIP_ENROLL=1 ;;
+        --no-quickshell) SKIP_QUICKSHELL=1 ;;
+        -h|--help)
+            cat <<'EOF'
+Voice AI Post-Install Setup (Thiết lập dữ liệu người dùng cho bản .deb)
+
+Cách dùng:
+  voice-ai-setup               Cài đặt đầy đủ (Whisper base, Piper TTS, Ollama + qwen3.8:2b, service, shortcut, GNOME toggle)
+  voice-ai-setup --offline     Chỉ cấu hình cục bộ bằng những file có sẵn, không tải mạng
+  voice-ai-setup --no-ollama   Bỏ qua bước tự cài Ollama và tải model qwen3.8:2b
+  voice-ai-setup --no-quickshell Bỏ qua bước gợi ý cài Quickshell overlay
+  voice-ai-setup --no-enroll   Không mở trình thiết lập giọng nói sau khi cài
+EOF
+            exit 0
+            ;;
+        *)
+            echo "❌ Tham số không hợp lệ: $arg (dùng --help để xem hướng dẫn)" >&2
+            exit 1
+            ;;
+    esac
+done
+
+DATA_DIR="${XDG_DATA_HOME:-${HOME}/.local/share}/voice-ai"
+WHISPER_DIR="${DATA_DIR}/models/whisper"
+PIPER_MODEL_DIR="${DATA_DIR}/models/piper"
+PIPER_BIN_DIR="${HOME}/.local/bin"
+PIPER_LIB_DIR="${HOME}/.local/lib/piper"
+PROFILE_PATH="${AI_ASSISTANT_OWNER_PROFILE:-${DATA_DIR}/owner_voice.json}"
+
+mkdir -p "$WHISPER_DIR" "$PIPER_MODEL_DIR" "$PIPER_BIN_DIR" "$(dirname "$PIPER_LIB_DIR")"
+
+has_internet() {
+    if [[ "$OFFLINE_MODE" -eq 1 ]]; then
+        return 1
+    fi
+    if command -v curl >/dev/null 2>&1; then
+        curl -fsSIL --connect-timeout 3 --max-time 5 https://huggingface.co >/dev/null 2>&1 \
+            || curl -fsSIL --connect-timeout 3 --max-time 5 https://github.com >/dev/null 2>&1
+    else
+        return 1
+    fi
+}
+
+download_if_missing() {
+    local url="$1"
+    local dest="$2"
+    local min_bytes="$3"
+    local label="$4"
+
+    if [[ -f "$dest" ]]; then
+        local sz
+        sz=$(stat -c%s "$dest" 2>/dev/null || echo 0)
+        if [[ "$sz" -ge "$min_bytes" ]]; then
+            echo "✅ Đã có sẵn ${label}: ${dest}"
+            return 0
+        fi
+    fi
+
+    if ! has_internet; then
+        echo "⚠️ Không có kết nối mạng (hoặc đang bật --offline) — chưa tải được ${label}." >&2
+        return 1
+    fi
+
+    echo "⬇️  Đang tải ${label}..."
+    if curl -fL --retry 3 --retry-delay 2 --progress-bar "$url" -o "${dest}.part"; then
+        mv "${dest}.part" "$dest"
+        echo "✅ Đã tải xong ${label}."
+        return 0
+    else
+        rm -f "${dest}.part"
+        echo "⚠️ Tải ${label} thất bại." >&2
+        return 1
+    fi
+}
+
+echo "🚀 Voice AI Setup — Chuẩn bị môi trường người dùng..."
+
+# 1. Whisper model
+if ! find "$WHISPER_DIR" /usr/share/voice-ai/models/whisper -maxdepth 1 -name 'ggml-*.bin' -size +50M 2>/dev/null | grep -q .; then
+    download_if_missing \
+        "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.bin" \
+        "${WHISPER_DIR}/ggml-base.bin" \
+        100000000 \
+        "Whisper Vietnamese (ggml-base.bin ~142 MB)" || true
+else
+    echo "✅ Đã phát hiện model Whisper sẵn sàng."
+fi
+
+# 2. Piper TTS binary + Vietnamese voice
+if [[ ! -x "${PIPER_BIN_DIR}/piper" || ! -d "${PIPER_LIB_DIR}/espeak-ng-data" ]]; then
+    if [[ ! -x "/usr/lib/voice-ai/piper/piper" ]]; then
+        ARCH="$(uname -m)"
+        case "$ARCH" in
+            x86_64|amd64) P_ARCH="x86_64" ;;
+            aarch64|arm64) P_ARCH="aarch64" ;;
+            *) P_ARCH="" ;;
+        esac
+        if [[ -n "$P_ARCH" ]] && has_internet; then
+            TMP_TAR="$(mktemp /tmp/piper_XXXXXX.tar.gz)"
+            echo "⬇️  Đang tải Piper TTS (${P_ARCH})..."
+            if curl -fL --retry 3 --retry-delay 2 --progress-bar \
+                "https://github.com/rhasspy/piper/releases/download/2023.11.14-2/piper_linux_${P_ARCH}.tar.gz" \
+                -o "$TMP_TAR"; then
+                rm -rf "${PIPER_LIB_DIR}.old"
+                [[ -d "$PIPER_LIB_DIR" ]] && mv "$PIPER_LIB_DIR" "${PIPER_LIB_DIR}.old"
+                mkdir -p "$PIPER_LIB_DIR"
+                if tar -xzf "$TMP_TAR" -C "$PIPER_LIB_DIR" --strip-components=1; then
+                    rm -rf "${PIPER_LIB_DIR}.old"
+                    ln -sf "${PIPER_LIB_DIR}/piper" "${PIPER_BIN_DIR}/piper"
+                    echo "✅ Đã cài Piper TTS."
+                else
+                    rm -rf "$PIPER_LIB_DIR"
+                    [[ -d "${PIPER_LIB_DIR}.old" ]] && mv "${PIPER_LIB_DIR}.old" "$PIPER_LIB_DIR"
+                fi
+            fi
+            rm -f "$TMP_TAR"
+        elif [[ "$OFFLINE_MODE" -eq 0 ]]; then
+            echo "⚠️ Chưa tải được Piper TTS (không có mạng hoặc kiến trúc chưa hỗ trợ)." >&2
+        fi
+    fi
+else
+    echo "✅ Đã có sẵn Piper TTS."
+fi
+
+if ! find "$PIPER_MODEL_DIR" /usr/share/voice-ai/models/piper -maxdepth 1 -name '*.onnx' -size +1M 2>/dev/null | grep -q .; then
+    download_if_missing \
+        "https://huggingface.co/rhasspy/piper-voices/resolve/main/vi/vi_VN/vais1000/medium/vi_VN-vais1000-medium.onnx" \
+        "${PIPER_MODEL_DIR}/vi_VN-giong_nu_pho_thong-medium.onnx" \
+        10000000 \
+        "Giọng đọc Piper tiếng Việt (~61 MB)" || true
+    download_if_missing \
+        "https://huggingface.co/rhasspy/piper-voices/resolve/main/vi/vi_VN/vais1000/medium/vi_VN-vais1000-medium.onnx.json" \
+        "${PIPER_MODEL_DIR}/vi_VN-giong_nu_pho_thong-medium.onnx.json" \
+        1000 \
+        "Cấu hình giọng đọc Piper" || true
+else
+    echo "✅ Đã có sẵn giọng đọc tiếng Việt Piper."
+fi
+
+# 3. Ollama + qwen3.8:2b
+if [[ "$SKIP_OLLAMA" -eq 0 ]]; then
+    if ! command -v ollama >/dev/null 2>&1; then
+        if has_internet; then
+            echo "⬇️  Chưa thấy Ollama — đang cài Ollama (có thể hỏi mật khẩu sudo)..."
+            curl -fsSL https://ollama.com/install.sh | sh || echo "⚠️ Tự cài Ollama không thành công; bạn có thể cài tại https://ollama.com" >&2
+        else
+            echo "⚠️ Đang offline — bỏ qua cài Ollama (cần kết nối mạng khi cài lần đầu)." >&2
+        fi
+    fi
+
+    if command -v ollama >/dev/null 2>&1; then
+        if ! curl -sf http://127.0.0.1:11434/api/tags >/dev/null 2>&1; then
+            systemctl start ollama 2>/dev/null || sudo systemctl start ollama 2>/dev/null || (nohup ollama serve >/tmp/ollama-serve.log 2>&1 &) || true
+            for _ in {1..10}; do
+                curl -sf http://127.0.0.1:11434/api/tags >/dev/null 2>&1 && break
+                sleep 1
+            done
+        fi
+        if curl -sf http://127.0.0.1:11434/api/tags >/dev/null 2>&1; then
+            if ! ollama list 2>/dev/null | grep -qE '^qwen3\.8:2b\b'; then
+                if has_internet; then
+                    echo "⬇️  Đang tải model Ollama mặc định (qwen3.8:2b ~2.1 GB)..."
+                    ollama pull qwen3.8:2b || echo "⚠️ Tải qwen3.8:2b thất bại; thử lại sau: ollama pull qwen3.8:2b" >&2
+                else
+                    echo "⚠️ Đang offline — chưa tải được qwen3.8:2b." >&2
+                fi
+            else
+                echo "✅ Đã có sẵn Ollama + model qwen3.8:2b."
+            fi
+        fi
+    fi
+fi
+
+# 4. Quickshell check (Ubuntu PPA helper for clean UI)
+if [[ "$SKIP_QUICKSHELL" -eq 0 ]] && ! command -v qs >/dev/null 2>&1 && ! command -v quickshell >/dev/null 2>&1; then
+    echo "ℹ️ Máy chưa cài Quickshell (giao diện Dynamic Island Glassmorphism)."
+    if [[ -f /etc/os-release ]] && grep -qi 'ID=ubuntu' /etc/os-release && command -v add-apt-repository >/dev/null 2>&1 && has_internet; then
+        if [[ -t 0 ]]; then
+            read -r -p "❓ Bạn có muốn tự thêm PPA & cài Quickshell ngay không? [Y/n] " ans
+            ans="${ans:-Y}"
+            if [[ "$ans" =~ ^[Yy]$ ]]; then
+                sudo add-apt-repository -y ppa:avengemedia/danklinux && sudo apt-get update && sudo apt-get install -y quickshell || true
+            fi
+        else
+            echo "   Trên Ubuntu có thể cài bằng: sudo add-apt-repository -y ppa:avengemedia/danklinux && sudo apt install -y quickshell"
+        fi
+    fi
+fi
+
+# 5. Systemd user service
+if command -v systemctl >/dev/null 2>&1; then
+    echo "⚙️ Kích hoạt systemd user service (voice-ai)..."
+    systemctl --user daemon-reload >/dev/null 2>&1 || true
+    systemctl --user enable --now voice-ai >/dev/null 2>&1 || systemctl --user restart voice-ai >/dev/null 2>&1 || true
+fi
+
+# 6. GNOME Quick Settings toggle & Super+I shortcut (if GNOME)
+if command -v gnome-extensions >/dev/null 2>&1; then
+    if gnome-extensions info voice-ai-toggle@ngoctu >/dev/null 2>&1; then
+        gnome-extensions enable voice-ai-toggle@ngoctu >/dev/null 2>&1 || true
+        echo "✅ Đã bật nút Voice AI trong GNOME Quick Settings."
+    else
+        echo "ℹ️ GNOME Shell chưa nạp extension mới trên phiên Wayland hiện tại — hãy Đăng xuất rồi Đăng nhập lại, sau đó chạy: gnome-extensions enable voice-ai-toggle@ngoctu"
+    fi
+fi
+
+if command -v gsettings >/dev/null 2>&1 && gsettings writable org.gnome.settings-daemon.plugins.media-keys custom-keybindings >/dev/null 2>&1; then
+    SLOT="/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/voice-ai/"
+    CUR_LIST="$(gsettings get org.gnome.settings-daemon.plugins.media-keys custom-keybindings)"
+    if [[ "$CUR_LIST" != *"$SLOT"* ]]; then
+        if [[ "$CUR_LIST" == "@as []" || "$CUR_LIST" == "[]" ]]; then
+            gsettings set org.gnome.settings-daemon.plugins.media-keys custom-keybindings "['${SLOT}']" || true
+        else
+            NEW_LIST="${CUR_LIST%]*}, '${SLOT}']"
+            gsettings set org.gnome.settings-daemon.plugins.media-keys custom-keybindings "$NEW_LIST" || true
+        fi
+    fi
+    gsettings set "org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:${SLOT}" name 'Voice AI - Nghe lệnh ngay' || true
+    gsettings set "org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:${SLOT}" command '/usr/bin/ai-assistant-rs --trigger' || true
+    gsettings set "org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:${SLOT}" binding '<Super>i' || true
+    echo "✅ Đã gắn phím tắt Super+I để kích hoạt Voice AI nhanh."
+fi
+
+# 7. Onboarding / Voice enrollment
+if [[ "$SKIP_ENROLL" -eq 0 && ! -s "$PROFILE_PATH" ]]; then
+    sleep 1
+    /usr/bin/ai-assistant-rs --onboarding >/dev/null 2>&1 || true
+fi
+
+echo ""
+echo "🎉 Hoàn tất! Dùng 'ai-voice status' để kiểm tra hoặc nhấn Super+I / mở Quick Settings."
