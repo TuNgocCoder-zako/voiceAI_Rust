@@ -207,12 +207,24 @@ if command -v systemctl >/dev/null 2>&1; then
 fi
 
 # 6. GNOME Quick Settings toggle & Super+I shortcut (if GNOME)
-if command -v gnome-extensions >/dev/null 2>&1; then
+IS_GNOME=0
+if echo "${XDG_CURRENT_DESKTOP:-}" | grep -qi "gnome" || pgrep -x gnome-shell >/dev/null 2>&1; then
+    IS_GNOME=1
+fi
+
+if [[ "$IS_GNOME" -eq 1 ]] && command -v gnome-extensions >/dev/null 2>&1; then
+    LOCAL_EXT_DIR="${HOME}/.local/share/gnome-shell/extensions/voice-ai-toggle@ngoctu"
+    SYS_EXT_DIR="/usr/share/gnome-shell/extensions/voice-ai-toggle@ngoctu"
+    if [[ -d "$LOCAL_EXT_DIR" && -d "$SYS_EXT_DIR" ]]; then
+        rm -rf "$LOCAL_EXT_DIR"
+        echo "🧹 Đã dọn bản GNOME extension dev cũ ở ${LOCAL_EXT_DIR} để dùng bản hệ thống."
+    fi
+
     if gnome-extensions info voice-ai-toggle@ngoctu >/dev/null 2>&1; then
         gnome-extensions enable voice-ai-toggle@ngoctu >/dev/null 2>&1 || true
         echo "✅ Đã bật nút Voice AI trong GNOME Quick Settings."
     else
-        echo "ℹ️ GNOME Shell chưa nạp extension mới trên phiên Wayland hiện tại — hãy Đăng xuất rồi Đăng nhập lại, sau đó chạy: gnome-extensions enable voice-ai-toggle@ngoctu"
+        echo "ℹ️ GNOME Shell chưa nạp extension mới trong phiên hiện tại."
     fi
 fi
 
@@ -241,3 +253,20 @@ fi
 
 echo ""
 echo "🎉 Hoàn tất! Dùng 'ai-voice status' để kiểm tra hoặc nhấn Super+I / mở Quick Settings."
+if [[ "$IS_GNOME" -eq 1 ]]; then
+    cat <<'EOF'
+
+==================================================================
+⚠️  LƯU Ý QUAN TRỌNG (GNOME / WAYLAND):
+    Hãy ĐĂNG XUẤT → ĐĂNG NHẬP LẠI (hoặc KHỞI ĐỘNG LẠI MÁY) 1 lần
+    để GNOME Shell nạp nút Quick Settings 'Voice AI' (mở Chat /
+    Cài đặt) và kích hoạt phím tắt Super+I hoạt động ổn định.
+==================================================================
+EOF
+    if command -v notify-send >/dev/null 2>&1; then
+        notify-send -u normal -i audio-input-microphone \
+            "Voice AI Assistant đã cài xong" \
+            "Hãy Đăng xuất → Đăng nhập lại (hoặc Khởi động lại máy) 1 lần để GNOME nhận nút Quick Settings và phím tắt Super+I." \
+            >/dev/null 2>&1 || true
+    fi
+fi

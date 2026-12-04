@@ -50,6 +50,9 @@ sudo apt install ./voice-ai_3.5.0_amd64.deb
 voice-ai-setup
 ```
 
+> [!IMPORTANT]
+> **Bắt buộc trên GNOME Wayland (Ubuntu mặc định):** Sau khi chạy `voice-ai-setup`, hãy **Đăng xuất → Đăng nhập lại (hoặc Khởi động lại máy) 1 lần**. GNOME Shell trên Wayland chỉ nạp extension mới trong `/usr/share/gnome-shell/extensions/` và phím tắt `Super+I` sau khi khởi động lại phiên đăng nhập; nếu chưa đăng nhập lại, nút `Voice AI` trong Quick Settings sẽ chưa hoạt động đúng (hoặc bấm `Mở khung Chat` chưa lên).
+
 Lệnh `voice-ai-setup` sẽ tự động:
 - Kiểm tra và tải các thành phần người dùng còn thiếu: **Whisper (`ggml-base.bin` ~142 MB)**, **Piper TTS + giọng tiếng Việt (~61 MB)**, **Ollama + model `qwen3.8:2b` (~2.1 GB)**.
 - Gợi ý cài **Quickshell** (trên Ubuntu qua PPA `ppa:avengemedia/danklinux`) nếu máy chưa có.
